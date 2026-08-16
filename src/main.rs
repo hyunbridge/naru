@@ -1,0 +1,272 @@
+//! Naru — a multi-tenant TLS-terminating edge.
+//!
+//! It terminates TLS, resolves a host and path to an upstream, and forwards.
+//! It stores nothing and decides nothing: the routing table comes from the
+//! control plane, and the last table loaded keeps serving through an outage.
+//!
+//! Edges are active-active. Every edge terminates every host, so every edge
+//! needs every certificate — which is why issuance is coordinated rather than
+//! per-node. See [`acme`].
+
+mod acme;
+mod canonical;
+mod certs;
+mod config;
+mod control;
+mod listen;
+mod mgmt;
+mod proxy;
+mod request;
+mod route;
+mod serve;
+mod supabase;
+
+use acme::activate::Activator;
+use acme::ca::Directory;
+use acme::store::{AcmeStore, SupabaseStore};
+use config::Config;
+use control::Control;
+use route::RouteStore;
+use serve::Engine;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::watch;
+use tracing::{info, warn};
+
+pub(crate) fn apply_header_mutations(
+    headers: &mut http::HeaderMap,
+    mutations: &route::HeaderMutations,
+) {
+    for (name, value) in mutations {
+        match value {
+            Some(value) => {
+                headers.insert(name.clone(), value.clone());
+            }
+            None => {
+                headers.remove(name);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn header_mutations_set_and_remove() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-remove", "old".parse().unwrap());
+        super::apply_header_mutations(
+            &mut headers,
+            &vec![
+                ("x-remove".parse().unwrap(), None),
+                ("x-set".parse().unwrap(), Some("new".parse().unwrap())),
+            ],
+        );
+        assert!(!headers.contains_key("x-remove"));
+        assert_eq!(headers["x-set"], "new");
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .json()
+        .init();
+
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("could not install the rustls crypto provider"))?;
+
+    let cfg = Config::from_env()?;
+    cfg.validate()?;
+    info!(edge_id = %cfg.edge_id, "starting Naru");
+
+    let routes = Arc::new(RouteStore::new());
+    let ready = Arc::new(AtomicBool::new(false));
+
+    let client = match cfg.supabase_url.clone() {
+        Some(url) => Some(
+            supabase::Client::connect(supabase::Config {
+                url,
+                publishable_key: cfg.supabase_publishable_key.clone().unwrap_or_default(),
+                email: cfg.auth_email.clone(),
+                password: cfg.auth_password.clone(),
+                session_path: Some(cfg.auth_session_path.clone()),
+            })
+            .await?,
+        ),
+        None => {
+            warn!(
+                "NARU_SUPABASE_URL is not set; serving an empty routing table (development only)"
+            );
+            ready.store(true, Ordering::SeqCst);
+            None
+        }
+    };
+
+    // Issuance needs both a directory and a control plane to coordinate through.
+    let acme_store: Option<Arc<dyn AcmeStore>> = match (&client, &cfg.acme_directory_url) {
+        (Some(client), Some(_)) => Some(Arc::new(SupabaseStore::new(client.clone()))),
+        _ => None,
+    };
+
+    let engine = Engine::new(
+        Arc::clone(&routes),
+        cfg.request_limits,
+        cfg.max_body_bytes,
+        acme_store.clone(),
+    );
+
+    // Route synchronization. Readiness means "there is a routing table", so an
+    // edge with nothing to serve stays out of the balancer's rotation.
+    if let Some(client) = &client {
+        let control = Arc::new(Control::new(client.clone(), Arc::clone(&routes)));
+        match control.sync().await {
+            Ok(count) => {
+                ready.store(true, Ordering::SeqCst);
+                engine.metrics.record_route_sync();
+                info!(routes = count, "initial routing table loaded");
+            }
+            Err(error) => warn!(%error, "initial route sync failed; starting unready"),
+        }
+        let ready = Arc::clone(&ready);
+        let metrics = Arc::clone(&engine.metrics);
+        let interval = cfg.sync_interval;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                match control.sync().await {
+                    Ok(count) => {
+                        ready.store(true, Ordering::SeqCst);
+                        metrics.record_route_sync();
+                        tracing::debug!(routes = count, "routing table refreshed");
+                    }
+                    Err(error) => warn!(%error, "route sync failed; serving the last known table"),
+                }
+            }
+        });
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut listeners = Vec::new();
+
+    // Built before the management listener so certificate expiry is reportable
+    // from the first scrape, whether or not issuance ever populates it.
+    let resolver = certs::DynamicCertResolver::new();
+
+    let (mgmt_listener, mgmt_addr) = listen::bind(&cfg.mgmt_addr).await?;
+    info!(addr = %mgmt_addr, "management listener");
+    listeners.push(tokio::spawn(mgmt::serve(
+        Arc::new(mgmt::Health {
+            ready: Arc::clone(&ready),
+            routes: Arc::clone(&routes),
+            metrics: Arc::clone(&engine.metrics),
+            resolver: Arc::clone(&resolver),
+        }),
+        mgmt_listener,
+        shutdown_rx.clone(),
+    )));
+
+    if !cfg.http_addr.is_empty() {
+        let (listener, addr) = listen::bind(&cfg.http_addr).await?;
+        info!(addr = %addr, "plaintext listener (http-01 and redirects)");
+        listeners.push(tokio::spawn(listen::serve_plaintext(
+            Arc::clone(&engine),
+            listener,
+            cfg.connection_limits,
+            shutdown_rx.clone(),
+        )));
+    }
+
+    // The listener opens with no certificates at all. Every handshake is
+    // refused until issuance activates one, and starts succeeding the moment it
+    // does, with no restart — the socket is not what waits on the CA.
+    if !cfg.https_addr.is_empty() {
+        if acme_store.is_none() {
+            warn!("NARU_HTTPS_ADDR is set but issuance is not configured; every handshake will be refused");
+        }
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(Arc::new(certs::server_config(Arc::clone(&resolver))));
+        let (listener, addr) = listen::bind(&cfg.https_addr).await?;
+        info!(addr = %addr, "tls listener (h2 + http/1.1)");
+        listeners.push(tokio::spawn(listen::serve_tls(
+            Arc::clone(&engine),
+            listener,
+            acceptor,
+            cfg.connection_limits,
+            shutdown_rx.clone(),
+        )));
+    }
+
+    if let (Some(store), Some(directory)) = (acme_store, cfg.acme_directory_url.clone()) {
+        let identity = Arc::new(acme::identity::load_or_create(
+            &cfg.edge_id,
+            &cfg.identity_key_path,
+        )?);
+        info!(public_key = %hex::encode(&identity.public_key), "edge identity ready");
+
+        info!(%directory, "issuance enabled");
+        tokio::spawn(acme::control::run(
+            store,
+            identity,
+            Arc::new(Activator::new(Arc::clone(&resolver))),
+            Arc::clone(&engine.metrics),
+            acme::control::Settings {
+                directory: Directory {
+                    url: directory,
+                    ca_bundle_path: cfg.acme_ca_bundle_path.clone(),
+                },
+                edge_id: cfg.edge_id.clone(),
+                lease_ttl_secs: cfg.lease_ttl_secs,
+                contact: cfg.acme_contact.clone(),
+                eab: cfg.acme_eab_kid.clone().zip(cfg.acme_eab_hmac_key.clone()),
+                agree_tos: cfg.acme_agree_tos,
+            },
+        ));
+    }
+
+    shutdown_signal().await;
+    info!("shutdown signal received; draining");
+    // Fail readiness first so the balancer stops sending new connections, then
+    // drain. The delay is its health-check interval.
+    ready.store(false, Ordering::SeqCst);
+    tokio::time::sleep(cfg.drain_delay).await;
+    let _ = shutdown_tx.send(true);
+    if tokio::time::timeout(
+        cfg.shutdown_timeout,
+        futures_util::future::join_all(listeners),
+    )
+    .await
+    .is_err()
+    {
+        warn!("listener drain timed out");
+    }
+    info!("shutdown complete");
+    Ok(())
+}
+
+/// Wait for the signal an orchestrator actually sends.
+///
+/// Docker, Kubernetes, and systemd all stop a process with SIGTERM. Waiting
+/// only on SIGINT means the drain above never runs where it matters: every
+/// deployment would cut in-flight requests when the grace period ends in
+/// SIGKILL.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+        warn!("could not install a SIGTERM handler; falling back to SIGINT only");
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

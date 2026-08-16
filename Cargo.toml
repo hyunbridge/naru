@@ -1,0 +1,100 @@
+[package]
+name = "naru"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Multi-tenant TLS-terminating edge: automatic certificates and bounded reverse proxying, driven by a control plane."
+
+[dependencies]
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = [
+    "client-legacy",
+    "http1",
+    "http2",
+    "server-graceful",
+    "tokio",
+] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+
+# aws-lc-rs, not ring: ring has no ML-KEM, so an edge on it cannot offer
+# X25519MLKEM768 and a current browser reports the connection as having no
+# post-quantum key exchange. What that costs an attacker recording traffic today
+# is nothing, which is the whole point of moving before it matters.
+#
+# `prefer-post-quantum` is in rustls' default feature set and has to be named
+# again here because these are turned off wholesale. It puts the hybrid group
+# first rather than merely supporting it.
+#
+# The build now needs a C toolchain (cmake and a C compiler) for aws-lc-sys.
+rustls = { version = "0.23", default-features = false, features = [
+    "aws-lc-rs",
+    "prefer-post-quantum",
+    "logging",
+    "std",
+    "tls12",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+rustls-pemfile = "2"
+
+# `-no-provider`: reqwest would otherwise pull rustls in with ring, putting a
+# second provider in the tree. It uses the one installed at startup instead.
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls-webpki-roots-no-provider",
+    "stream",
+    "http2",
+    "json",
+] }
+url = "2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+idna = "1"
+unicode-normalization = "0.1"
+
+anyhow = "1"
+thiserror = "2"
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# ACME: account keys (ES256), key sealing (HPKE/X25519), CSRs, chain validation.
+base64 = "0.22"
+hex = "0.4"
+sha2 = "0.10"
+hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+pem = "3"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hpke = { version = "0.12", features = ["alloc", "std", "x25519"] }
+rand = "0.8"
+# `verify-aws`, not `verify`: the latter is backed by ring. Named explicitly
+# because naru calls verify_signature itself — before this the method existed
+# only because rcgen happened to switch on x509-parser/verify for its own
+# reasons, so the chain check compiled by coincidence rather than by request.
+x509-parser = { version = "0.18", default-features = false, features = ["verify-aws"] }
+# Also off ring, so one implementation generates keys, signs and terminates TLS.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+zeroize = "1"
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "aws-lc-rs"] }
+
+[dev-dependencies]
+# Also off ring, so one implementation generates keys, signs and terminates TLS.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,360 @@
+//! The certificate authority, behind a seam naru's coordination can drive.
+//!
+//! RFC 8555 itself is `instant-acme`'s job. What stays here is the shape naru
+//! needs: an issuance that hands its challenges to the control plane before
+//! validation, and that finalizes with a CSR whose key naru generated and
+//! sealed first.
+//!
+//! naru previously implemented the protocol by hand. Running that against a
+//! real CA found a missing User-Agent, an authorization parser that rejected
+//! challenge types it did not use, and validity checking with no tolerance for
+//! clock skew — three defects a maintained client does not have.
+
+use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use instant_acme::{
+    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
+    NewOrder, OrderStatus, RetryPolicy,
+};
+
+/// The challenge types naru can answer.
+///
+/// DNS-01 is absent because it needs credentials for the customer's zone, which
+/// an edge has no business holding. Both of the others are answered by this
+/// process on a port it already listens on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeKind {
+    /// Answered on port 80, under `/.well-known/acme-challenge/`.
+    Http01,
+    /// Answered during the TLS handshake, on the `acme-tls/1` protocol.
+    TlsAlpn01,
+}
+
+impl ChallengeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChallengeKind::Http01 => "http-01",
+            ChallengeKind::TlsAlpn01 => "tls-alpn-01",
+        }
+    }
+
+    fn to_acme(self) -> ChallengeType {
+        match self {
+            ChallengeKind::Http01 => ChallengeType::Http01,
+            ChallengeKind::TlsAlpn01 => ChallengeType::TlsAlpn01,
+        }
+    }
+}
+
+/// What an edge must be able to answer for one challenge.
+#[derive(Debug, Clone)]
+pub struct Challenge {
+    pub kind: ChallengeKind,
+    /// Identifies the challenge. For HTTP-01 this is the last path segment; for
+    /// TLS-ALPN-01 there is no path, so it is only a key.
+    pub token: String,
+    /// For HTTP-01, the key authorization served verbatim. For TLS-ALPN-01, the
+    /// base64url SHA-256 digest that goes in the certificate's acmeIdentifier.
+    pub response: String,
+}
+
+/// Where a challenge answer is published so that *any* edge can serve it.
+#[async_trait]
+pub trait ChallengePublisher: Send + Sync {
+    async fn publish(&self, host: &str, challenge: &Challenge) -> Result<()>;
+    /// Called once the CA has accepted, so the answer stops being served.
+    async fn retire(&self, host: &str, challenge: &Challenge) -> Result<()>;
+}
+
+#[derive(Debug, Clone)]
+pub struct Obtained {
+    pub order_url: String,
+    pub certificate_pem: String,
+}
+
+#[async_trait]
+pub trait CertificateAuthority: Send + Sync {
+    /// Run one issuance for `host`.
+    ///
+    /// `resume` is a previously persisted order URL; passing it picks that order
+    /// up rather than spending a new one. `csr_der` is finalized as-is, so the
+    /// private key never leaves the caller.
+    async fn obtain(
+        &self,
+        host: &str,
+        resume: Option<&str>,
+        csr_der: &[u8],
+        publisher: &dyn ChallengePublisher,
+    ) -> Result<Obtained>;
+}
+
+/// How the account is reached: a directory URL, and optionally extra trust for
+/// a CA that is not publicly trusted.
+pub struct Directory {
+    pub url: String,
+    pub ca_bundle_path: Option<std::path::PathBuf>,
+}
+
+impl Directory {
+    fn builder(&self) -> Result<instant_acme::AccountBuilder> {
+        Ok(match &self.ca_bundle_path {
+            Some(path) => Account::builder_with_root(path)
+                .with_context(|| format!("load the ACME CA bundle {}", path.display()))?,
+            None => Account::builder().context("build the ACME client")?,
+        })
+    }
+}
+
+/// Register a new account, returning it with the credentials to persist.
+///
+/// The credentials are the account key. They are returned rather than stored so
+/// the caller can seal them to every edge before anything else uses them.
+pub async fn register(
+    directory: &Directory,
+    contact: &[String],
+    agree_tos: bool,
+    eab: Option<(&str, &str)>,
+) -> Result<(Box<dyn CertificateAuthority>, Vec<u8>)> {
+    let contact: Vec<&str> = contact.iter().map(String::as_str).collect();
+    let external = eab
+        .map(|(kid, key_b64)| {
+            let key = URL_SAFE_NO_PAD
+                .decode(key_b64)
+                .context("NARU_ACME_EAB_HMAC_KEY must be base64url without padding")?;
+            instant_acme::ExternalAccountKey::new(kid.to_string(), &key);
+            Ok::<_, anyhow::Error>(instant_acme::ExternalAccountKey::new(kid.to_string(), &key))
+        })
+        .transpose()?;
+
+    let (account, credentials) = directory
+        .builder()?
+        .create(
+            &NewAccount {
+                contact: &contact,
+                terms_of_service_agreed: agree_tos,
+                only_return_existing: false,
+            },
+            directory.url.clone(),
+            external.as_ref(),
+        )
+        .await
+        .context("register an ACME account")?;
+
+    let serialized = serde_json::to_vec(&credentials).context("serialize account credentials")?;
+    Ok((Box::new(InstantAcme { account }), serialized))
+}
+
+/// Restore an account from previously sealed credentials.
+pub async fn restore(
+    directory: &Directory,
+    credentials: &[u8],
+) -> Result<Box<dyn CertificateAuthority>> {
+    let credentials: AccountCredentials =
+        serde_json::from_slice(credentials).context("parse account credentials")?;
+    let account = directory
+        .builder()?
+        .from_credentials(credentials)
+        .await
+        .context("restore the ACME account")?;
+    Ok(Box::new(InstantAcme { account }))
+}
+
+struct InstantAcme {
+    account: Account,
+}
+
+#[async_trait]
+impl CertificateAuthority for InstantAcme {
+    async fn obtain(
+        &self,
+        host: &str,
+        resume: Option<&str>,
+        csr_der: &[u8],
+        publisher: &dyn ChallengePublisher,
+    ) -> Result<Obtained> {
+        let mut order = match resume {
+            Some(url) => self
+                .account
+                .order(url.to_string())
+                .await
+                .context("resume the ACME order")?,
+            None => self
+                .account
+                .new_order(&NewOrder::new(&[Identifier::Dns(host.to_string())]))
+                .await
+                .context("create an ACME order")?,
+        };
+        let order_url = order.url().to_string();
+
+        // Publish the answer before telling the CA anything is ready: the CA
+        // may reach any edge, so it has to be in the control plane first.
+        //
+        // RFC 8555 needs exactly one challenge completed per authorization, so
+        // naru answers the first type it can. HTTP-01 comes first because port
+        // 80 is always listening, while TLS-ALPN-01 needs the handshake to
+        // reach us on 443 — which a network that blocks 80 usually allows, so
+        // it is the fallback rather than an unsupported case.
+        let mut published = Vec::new();
+        let mut authorizations = order.authorizations();
+        while let Some(authorization) = authorizations.next().await {
+            let mut authorization = authorization.context("read an ACME authorization")?;
+            match authorization.status {
+                AuthorizationStatus::Valid => continue,
+                AuthorizationStatus::Pending => {}
+                other => return Err(anyhow!("authorization for {host} is {other:?}")),
+            }
+
+            let offered = [ChallengeKind::Http01, ChallengeKind::TlsAlpn01]
+                .into_iter()
+                .find(|kind| {
+                    let wanted = kind.to_acme();
+                    authorization
+                        .challenges
+                        .iter()
+                        .any(|challenge| challenge.r#type == wanted)
+                })
+                .ok_or_else(|| anyhow!("the CA offered no challenge naru can answer for {host}"))?;
+
+            let mut handle = authorization
+                .challenge(offered.to_acme())
+                .expect("the challenge was just found");
+            let key_authorization = handle.key_authorization();
+            let challenge = Challenge {
+                kind: offered,
+                token: token_of(key_authorization.as_str()),
+                response: match offered {
+                    ChallengeKind::Http01 => key_authorization.as_str().to_string(),
+                    ChallengeKind::TlsAlpn01 => URL_SAFE_NO_PAD.encode(key_authorization.digest()),
+                },
+            };
+            publisher.publish(host, &challenge).await?;
+            handle
+                .set_ready()
+                .await
+                .with_context(|| format!("signal readiness for {}", offered.as_str()))?;
+            published.push(challenge);
+        }
+
+        let status = order
+            .poll_ready(&RetryPolicy::default())
+            .await
+            .context("wait for the order to become ready")?;
+        if status != OrderStatus::Ready {
+            return Err(anyhow!("order for {host} ended as {status:?}"));
+        }
+
+        // Retire the answers now that the CA has accepted them, so nothing
+        // stays serveable longer than it must.
+        for challenge in &published {
+            if let Err(error) = publisher.retire(host, challenge).await {
+                tracing::warn!(
+                    error = crate::serve::chain(&error),
+                    %host,
+                    "could not retire a challenge answer"
+                );
+            }
+        }
+
+        order
+            .finalize_csr(csr_der)
+            .await
+            .context("finalize the order")?;
+        let certificate_pem = order
+            .poll_certificate(&RetryPolicy::default())
+            .await
+            .context("download the certificate")?;
+
+        Ok(Obtained {
+            order_url,
+            certificate_pem,
+        })
+    }
+}
+
+/// The challenge token, recovered from the key authorization.
+///
+/// RFC 8555 defines a key authorization as `token || "." || thumbprint`, so the
+/// part before the first dot is the token the CA will ask for at
+/// `/.well-known/acme-challenge/<token>`. `instant-acme` does not expose the
+/// token on a challenge handle, and this is exact rather than a guess.
+fn token_of(key_authorization: &str) -> String {
+    key_authorization
+        .split_once('.')
+        .map(|(token, _)| token)
+        .unwrap_or(key_authorization)
+        .to_string()
+}
+
+/// A self-signed certificate answering a TLS-ALPN-01 challenge for `host`.
+///
+/// RFC 8737: the certificate carries the key authorization digest in a critical
+/// `acmeIdentifier` extension, and is served only when the client negotiates
+/// the `acme-tls/1` protocol.
+pub fn tls_alpn_certificate(host: &str, digest_b64: &str) -> Result<(String, String)> {
+    let digest = URL_SAFE_NO_PAD
+        .decode(digest_b64)
+        .context("challenge digest is not base64url")?;
+    let key = rcgen::KeyPair::generate().context("generate a challenge key")?;
+    let mut params =
+        rcgen::CertificateParams::new(vec![host.to_string()]).context("challenge certificate")?;
+    params.custom_extensions = vec![rcgen::CustomExtension::new_acme_identifier(&digest)];
+    let certificate = params
+        .self_signed(&key)
+        .context("sign the challenge certificate")?;
+    Ok((certificate.pem(), key.serialize_pem()))
+}
+
+/// The ALPN protocol a TLS-ALPN-01 validation negotiates.
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenge_kinds_use_their_rfc_names() {
+        assert_eq!(ChallengeKind::Http01.as_str(), "http-01");
+        assert_eq!(ChallengeKind::TlsAlpn01.as_str(), "tls-alpn-01");
+    }
+
+    #[test]
+    fn the_token_is_the_part_of_the_key_authorization_before_the_thumbprint() {
+        assert_eq!(token_of("abc123.thumbprint-value"), "abc123");
+        // A thumbprint is base64url, so a dot only ever separates the two parts.
+        assert_eq!(token_of("abc123"), "abc123");
+    }
+
+    #[test]
+    fn a_tls_alpn_certificate_carries_the_digest_and_covers_the_host() {
+        use x509_parser::prelude::{FromDer, X509Certificate};
+
+        let digest = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let (cert_pem, key_pem) = tls_alpn_certificate("example.com", &digest).unwrap();
+        assert!(key_pem.contains("PRIVATE KEY"));
+
+        let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).unwrap();
+        let (_, cert) = X509Certificate::from_der(&pem.contents).unwrap();
+
+        // id-pe-acmeIdentifier, 1.3.6.1.5.5.7.1.31, and it must be critical.
+        let extension = cert
+            .extensions()
+            .iter()
+            .find(|e| e.oid.to_id_string() == "1.3.6.1.5.5.7.1.31")
+            .expect("the acmeIdentifier extension is what the CA looks for");
+        assert!(extension.critical);
+        assert!(
+            extension.value.ends_with(&[7u8; 32]),
+            "the extension must carry the challenge digest"
+        );
+
+        let names = cert.subject_alternative_name().unwrap().unwrap();
+        assert!(format!("{:?}", names.value.general_names).contains("example.com"));
+    }
+
+    #[test]
+    fn a_bad_digest_is_refused_rather_than_signed() {
+        assert!(tls_alpn_certificate("example.com", "not base64!").is_err());
+    }
+}

@@ -1,0 +1,513 @@
+//! Deciding when to issue, and keeping the result usable by every edge.
+//!
+//! The protocol belongs to [`crate::acme::ca`]. What is here is naru's part:
+//! not re-issuing a still-fresh certificate, backing off after a failure,
+//! sealing the private key to every edge *before* the CA is asked to sign it,
+//! and persisting each step so a failover resumes rather than restarts.
+
+use crate::acme::ca::{CertificateAuthority, Challenge, ChallengePublisher};
+use crate::acme::identity::Identity;
+use crate::acme::store::{AcmeAccount, AcmeChallenge, AcmeOrder, AcmeStore};
+use crate::acme::{cert, secrets};
+use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
+use zeroize::Zeroizing;
+
+pub struct Issuer<'a, S: AcmeStore + ?Sized> {
+    store: &'a S,
+    identity: &'a Identity,
+    directory: String,
+    /// How long a published challenge answer stays serveable.
+    challenge_ttl_secs: u64,
+    /// Renew once remaining lifetime drops below this.
+    renewal_window_secs: u64,
+}
+
+impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
+    pub fn new(store: &'a S, identity: &'a Identity, directory: &str) -> Self {
+        Issuer {
+            store,
+            identity,
+            directory: directory.to_string(),
+            challenge_ttl_secs: 3600,
+            renewal_window_secs: 30 * 24 * 3600,
+        }
+    }
+
+    /// This edge's copy of the account credentials, if it has one.
+    pub async fn load_account_credentials(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some(account) = self.store.load_account(&self.directory).await? else {
+            return Ok(None);
+        };
+        match secrets::open_for_self(
+            self.identity,
+            secrets::KIND_ACCOUNT,
+            &account.encrypted_keys,
+        ) {
+            Some(plaintext) => Ok(Some(Zeroizing::new(plaintext))),
+            None => Err(anyhow!(
+                "an account exists but this edge holds no decryptable copy; \
+                 a surviving edge must re-seal it"
+            )),
+        }
+    }
+
+    /// Seal freshly registered account credentials to every edge and persist.
+    pub async fn persist_account(&self, credentials: &[u8]) -> Result<()> {
+        let encrypted_keys =
+            secrets::seal_for_edges(self.store, secrets::KIND_ACCOUNT, credentials).await?;
+        self.store
+            .save_account(&AcmeAccount {
+                directory: self.directory.clone(),
+                account_url: None,
+                encrypted_keys,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Issue or renew as needed, returning the order carrying the certificate.
+    pub async fn ensure_certificate(
+        &self,
+        ca: &dyn CertificateAuthority,
+        host: &str,
+        now: u64,
+    ) -> Result<AcmeOrder> {
+        if let Some(existing) = self
+            .store
+            .load_order_for_host(&self.directory, host)
+            .await?
+        {
+            if existing.status == "VALID" && existing.certificate.is_some() {
+                if let Some(not_after) = existing.not_after {
+                    if not_after.saturating_sub(now) > self.renewal_window_secs {
+                        return Ok(existing);
+                    }
+                }
+            }
+            // Retrying a rejected order every tick is the fastest way to get
+            // rate-limited by the CA.
+            if existing.status == "FAILED" && existing.retry_at.is_some_and(|at| at > now) {
+                return Err(anyhow!(
+                    "issuance for {host} deferred until {}",
+                    existing.retry_at.unwrap()
+                ));
+            }
+        }
+        self.issue_for_host(ca, host, now).await
+    }
+
+    /// One full issuance, persisting each step.
+    pub async fn issue_for_host(
+        &self,
+        ca: &dyn CertificateAuthority,
+        host: &str,
+        now: u64,
+    ) -> Result<AcmeOrder> {
+        // Resume the last incomplete order when there is one; otherwise record
+        // a fresh one before any remote action, so a crash still leaves
+        // something to resume from.
+        let mut record = match self
+            .store
+            .load_order_for_host(&self.directory, host)
+            .await?
+            .filter(|record| record.status != "VALID")
+        {
+            Some(mut record) => {
+                record.error = None;
+                record.retry_at = None;
+                record
+            }
+            None => {
+                let mut record = AcmeOrder {
+                    directory: self.directory.clone(),
+                    host: host.to_string(),
+                    status: "PENDING".to_string(),
+                    ..Default::default()
+                };
+                record.order_id = self.store.create_order(&record).await?;
+                record
+            }
+        };
+
+        if let Err(error) = self.drive(ca, host, &mut record, now).await {
+            record.status = "FAILED".to_string();
+            record.retry_count = record.retry_count.saturating_add(1);
+            // Capped so a long-broken host still retries about hourly.
+            let backoff = 60u64.saturating_mul(1 << record.retry_count.saturating_sub(1).min(6));
+            record.retry_at = Some(now.saturating_add(backoff));
+            record.error = Some(format!("{error:#}").chars().take(2000).collect());
+            self.store
+                .update_order(&record)
+                .await
+                .context("persist issuance failure")?;
+            return Err(error);
+        }
+        Ok(record)
+    }
+
+    async fn drive(
+        &self,
+        ca: &dyn CertificateAuthority,
+        host: &str,
+        record: &mut AcmeOrder,
+        now: u64,
+    ) -> Result<()> {
+        // Generate and seal the key before the CA signs anything. If this edge
+        // dies right after, every other edge can still use what arrives.
+        let key_pem =
+            match secrets::open_for_self(self.identity, secrets::KIND_CERT, &record.encrypted_keys)
+            {
+                Some(existing) => Zeroizing::new(
+                    String::from_utf8(existing).context("certificate key is not utf8")?,
+                ),
+                None => {
+                    let (key_pem, _) = cert::generate_csr(&[host.to_string()])?;
+                    let key_pem = Zeroizing::new(key_pem);
+                    record.encrypted_keys =
+                        secrets::seal_for_edges(self.store, secrets::KIND_CERT, key_pem.as_bytes())
+                            .await?;
+                    record.status = "FINALIZING".to_string();
+                    self.store.update_order(record).await?;
+                    key_pem
+                }
+            };
+        let csr_der = cert::generate_csr_with_key(&[host.to_string()], &key_pem)?;
+
+        let publisher = StorePublisher {
+            store: self.store,
+            order_id: record.order_id.clone(),
+            expires_at: now + self.challenge_ttl_secs,
+        };
+        let obtained = ca
+            .obtain(host, record.order_url.as_deref(), &csr_der, &publisher)
+            .await?;
+
+        // Validate before recording success: a chain we cannot verify must not
+        // reach the activation path.
+        let info = cert::validate_certificate(&obtained.certificate_pem, host, now)?;
+
+        record.order_url = Some(obtained.order_url);
+        record.status = "VALID".to_string();
+        record.certificate = Some(obtained.certificate_pem);
+        record.not_after = Some(info.not_after);
+        self.store.update_order(record).await?;
+        Ok(())
+    }
+}
+
+/// Publishes challenge answers into the control plane, where any edge can find
+/// them — the CA reaches whichever edge the load balancer picks.
+struct StorePublisher<'a, S: AcmeStore + ?Sized> {
+    store: &'a S,
+    order_id: String,
+    expires_at: u64,
+}
+
+impl<S: AcmeStore + ?Sized> StorePublisher<'_, S> {
+    async fn write(&self, host: &str, challenge: &Challenge, status: &str) -> Result<()> {
+        self.store
+            .upsert_challenge(&AcmeChallenge {
+                order_id: Some(self.order_id.clone()),
+                kind: challenge.kind.as_str().to_string(),
+                host: host.to_string(),
+                token: challenge.token.clone(),
+                response: challenge.response.clone(),
+                status: status.to_string(),
+                expires_at: self.expires_at,
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl<S: AcmeStore + ?Sized> ChallengePublisher for StorePublisher<'_, S> {
+    async fn publish(&self, host: &str, challenge: &Challenge) -> Result<()> {
+        self.write(host, challenge, "ACTIVE").await
+    }
+
+    async fn retire(&self, host: &str, challenge: &Challenge) -> Result<()> {
+        self.write(host, challenge, "VALID").await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acme::ca::{ChallengeKind, Obtained};
+    use crate::acme::hpke;
+    use crate::acme::store::InMemoryStore;
+    use rcgen::{CertificateParams, KeyPair};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn identity(edge_id: &str) -> Identity {
+        let (private_key, public_key) = hpke::gen_keypair();
+        Identity {
+            edge_id: edge_id.to_string(),
+            private_key,
+            public_key,
+        }
+    }
+
+    fn now() -> u64 {
+        1_800_000_000
+    }
+
+    /// A CA that publishes both challenge types, then signs or fails.
+    struct FakeCa {
+        orders: AtomicU32,
+        fail: bool,
+    }
+
+    impl FakeCa {
+        fn new() -> FakeCa {
+            FakeCa {
+                orders: AtomicU32::new(0),
+                fail: false,
+            }
+        }
+        fn failing() -> FakeCa {
+            FakeCa {
+                orders: AtomicU32::new(0),
+                fail: true,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CertificateAuthority for FakeCa {
+        async fn obtain(
+            &self,
+            host: &str,
+            _resume: Option<&str>,
+            _csr_der: &[u8],
+            publisher: &dyn ChallengePublisher,
+        ) -> Result<Obtained> {
+            self.orders.fetch_add(1, Ordering::SeqCst);
+            for kind in [ChallengeKind::Http01, ChallengeKind::TlsAlpn01] {
+                publisher
+                    .publish(
+                        host,
+                        &Challenge {
+                            kind,
+                            token: format!("tok-{}", kind.as_str()),
+                            response: format!("resp-{}", kind.as_str()),
+                        },
+                    )
+                    .await?;
+            }
+            if self.fail {
+                return Err(anyhow!("CA rejected the CSR"));
+            }
+            for kind in [ChallengeKind::Http01, ChallengeKind::TlsAlpn01] {
+                publisher
+                    .retire(
+                        host,
+                        &Challenge {
+                            kind,
+                            token: format!("tok-{}", kind.as_str()),
+                            response: format!("resp-{}", kind.as_str()),
+                        },
+                    )
+                    .await?;
+            }
+            let key = KeyPair::generate().unwrap();
+            Ok(Obtained {
+                order_url: "https://acme.test/order/1".into(),
+                certificate_pem: CertificateParams::new(vec![host.to_string()])
+                    .unwrap()
+                    .self_signed(&key)
+                    .unwrap()
+                    .pem(),
+            })
+        }
+    }
+
+    async fn store_with(edges: &[&Identity]) -> InMemoryStore {
+        let store = InMemoryStore::new();
+        for edge in edges {
+            store
+                .enroll_edge(&edge.edge_id, &edge.public_key)
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn issuance_seals_the_key_to_every_edge() {
+        let a = identity("edge-a");
+        let b = identity("edge-b");
+        let store = store_with(&[&a, &b]).await;
+        let order = Issuer::new(&store, &a, "dir")
+            .ensure_certificate(&FakeCa::new(), "example.com", now())
+            .await
+            .unwrap();
+
+        assert_eq!(order.status, "VALID");
+        assert!(order.certificate.is_some());
+        // The peer must be able to open the key, or it could never activate.
+        assert!(secrets::open_for_self(&b, secrets::KIND_CERT, &order.encrypted_keys).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_serveable_while_the_ca_is_still_checking() {
+        let a = identity("edge-a");
+        let store = store_with(&[&a]).await;
+        // Fails after publishing — exactly the window the CA verifies in.
+        let _ = Issuer::new(&store, &a, "dir")
+            .ensure_certificate(&FakeCa::failing(), "example.com", now())
+            .await;
+
+        assert_eq!(
+            store
+                .active_challenge("example.com", "tok-http-01")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("resp-http-01")
+        );
+        assert_eq!(
+            store.active_tls_alpn_challenges().await.unwrap(),
+            vec![("example.com".to_string(), "resp-tls-alpn-01".to_string())],
+            "both challenge types must be answerable; the CA chooses"
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_stop_being_served_once_the_ca_accepts() {
+        let a = identity("edge-a");
+        let store = store_with(&[&a]).await;
+        Issuer::new(&store, &a, "dir")
+            .ensure_certificate(&FakeCa::new(), "example.com", now())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .active_challenge("example.com", "tok-http-01")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(store.active_tls_alpn_challenges().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_fresh_certificate_is_not_reissued() {
+        let a = identity("edge-a");
+        let store = store_with(&[&a]).await;
+        let ca = FakeCa::new();
+        let issuer = Issuer::new(&store, &a, "dir");
+        issuer
+            .ensure_certificate(&ca, "example.com", now())
+            .await
+            .unwrap();
+        issuer
+            .ensure_certificate(&ca, "example.com", now())
+            .await
+            .unwrap();
+        assert_eq!(
+            ca.orders.load(Ordering::SeqCst),
+            1,
+            "a still-fresh certificate must not spend another order"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_persisted_and_backed_off() {
+        let a = identity("edge-a");
+        let store = store_with(&[&a]).await;
+        let issuer = Issuer::new(&store, &a, "dir");
+
+        assert!(issuer
+            .ensure_certificate(&FakeCa::failing(), "example.com", now())
+            .await
+            .is_err());
+        let record = store
+            .load_order_for_host("dir", "example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, "FAILED");
+        assert_eq!(record.retry_count, 1);
+        assert!(record.retry_at.unwrap() > now());
+        assert!(
+            record.error.unwrap().contains("CA rejected"),
+            "the persisted error must name the cause, not just the step"
+        );
+
+        assert!(issuer
+            .ensure_certificate(&FakeCa::failing(), "example.com", now())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_order_reuses_the_key_it_already_sealed() {
+        let a = identity("edge-a");
+        let store = store_with(&[&a]).await;
+        let _ = Issuer::new(&store, &a, "dir")
+            .ensure_certificate(&FakeCa::failing(), "example.com", now())
+            .await;
+        let first = store
+            .load_order_for_host("dir", "example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        let sealed = secrets::open_for_self(&a, secrets::KIND_CERT, &first.encrypted_keys).unwrap();
+
+        // Past the backoff, the retry must not mint a second key: the peers
+        // already hold sealed copies of the first.
+        let later = first.retry_at.unwrap() + 1;
+        Issuer::new(&store, &a, "dir")
+            .ensure_certificate(&FakeCa::new(), "example.com", later)
+            .await
+            .unwrap();
+        let second = store
+            .load_order_for_host("dir", "example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            secrets::open_for_self(&a, secrets::KIND_CERT, &second.encrypted_keys).unwrap(),
+            sealed
+        );
+    }
+
+    #[tokio::test]
+    async fn account_credentials_round_trip_to_a_peer() {
+        let a = identity("edge-a");
+        let b = identity("edge-b");
+        let store = store_with(&[&a, &b]).await;
+        Issuer::new(&store, &a, "dir")
+            .persist_account(b"{\"credentials\":\"opaque\"}")
+            .await
+            .unwrap();
+
+        let loaded = Issuer::new(&store, &b, "dir")
+            .load_account_credentials()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*loaded, b"{\"credentials\":\"opaque\"}");
+    }
+
+    #[tokio::test]
+    async fn an_edge_with_no_sealed_copy_says_so_rather_than_registering_again() {
+        let a = identity("edge-a");
+        let store = store_with(&[&a]).await;
+        Issuer::new(&store, &a, "dir")
+            .persist_account(b"creds")
+            .await
+            .unwrap();
+
+        let stranger = identity("edge-z");
+        let error = Issuer::new(&store, &stranger, "dir")
+            .load_account_credentials()
+            .await
+            .expect_err("registering a second account would be worse than failing");
+        assert!(error.to_string().contains("re-seal"));
+    }
+}
