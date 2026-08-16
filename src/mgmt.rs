@@ -163,7 +163,7 @@ mod tests {
             ready: Arc::new(AtomicBool::new(false)),
             routes: Arc::new(RouteStore::new()),
             metrics: Arc::new(Metrics::default()),
-            resolver: crate::certs::DynamicCertResolver::new(),
+            resolver: crate::certs::DynamicCertResolver::new(crate::acme::ChallengeAnswers::new()),
         };
         assert_eq!(handle(&health, "/readyz").status(), 503);
         assert_eq!(handle(&health, "/livez").status(), 200);
@@ -186,7 +186,7 @@ mod tests {
             ready: Arc::new(AtomicBool::new(true)),
             routes: Arc::new(RouteStore::new()),
             metrics: Arc::new(Metrics::default()),
-            resolver: crate::certs::DynamicCertResolver::new(),
+            resolver: crate::certs::DynamicCertResolver::new(crate::acme::ChallengeAnswers::new()),
         };
         assert!(render(&health).contains("naru_certificates 0"));
 

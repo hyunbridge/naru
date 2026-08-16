@@ -15,6 +15,9 @@ use zeroize::Zeroizing;
 
 pub struct Issuer<'a, S: AcmeStore + ?Sized> {
     store: &'a S,
+    /// Seeded as answers are published, so the CA is not told to validate
+    /// something this edge cannot yet serve.
+    answers: &'a crate::acme::ChallengeAnswers,
     identity: &'a Identity,
     directory: String,
     /// How long a published challenge answer stays serveable.
@@ -24,9 +27,15 @@ pub struct Issuer<'a, S: AcmeStore + ?Sized> {
 }
 
 impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
-    pub fn new(store: &'a S, identity: &'a Identity, directory: &str) -> Self {
+    pub fn new(
+        store: &'a S,
+        answers: &'a crate::acme::ChallengeAnswers,
+        identity: &'a Identity,
+        directory: &str,
+    ) -> Self {
         Issuer {
             store,
+            answers,
             identity,
             directory: directory.to_string(),
             challenge_ttl_secs: 3600,
@@ -176,6 +185,7 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
 
         let publisher = StorePublisher {
             store: self.store,
+            answers: self.answers,
             order_id: record.order_id.clone(),
             expires_at: now + self.challenge_ttl_secs,
         };
@@ -200,23 +210,30 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
 /// them — the CA reaches whichever edge the load balancer picks.
 struct StorePublisher<'a, S: AcmeStore + ?Sized> {
     store: &'a S,
+    answers: &'a crate::acme::ChallengeAnswers,
     order_id: String,
     expires_at: u64,
 }
 
 impl<S: AcmeStore + ?Sized> StorePublisher<'_, S> {
     async fn write(&self, host: &str, challenge: &Challenge, status: &str) -> Result<()> {
-        self.store
-            .upsert_challenge(&AcmeChallenge {
-                order_id: Some(self.order_id.clone()),
-                kind: challenge.kind.as_str().to_string(),
-                host: host.to_string(),
-                token: challenge.token.clone(),
-                response: challenge.response.clone(),
-                status: status.to_string(),
-                expires_at: self.expires_at,
-            })
-            .await?;
+        let record = AcmeChallenge {
+            order_id: Some(self.order_id.clone()),
+            kind: challenge.kind.as_str().to_string(),
+            host: host.to_string(),
+            token: challenge.token.clone(),
+            response: challenge.response.clone(),
+            status: status.to_string(),
+            expires_at: self.expires_at,
+        };
+        self.store.upsert_challenge(&record).await?;
+        // Peers learn of this on their next refresh; this edge is about to be
+        // asked for it, so it learns now.
+        if status == "ACTIVE" {
+            self.answers.publish(&record);
+        } else {
+            self.answers.retire(&record);
+        }
         Ok(())
     }
 }
@@ -252,6 +269,22 @@ mod tests {
 
     fn now() -> u64 {
         1_800_000_000
+    }
+
+    fn answers() -> std::sync::Arc<crate::acme::ChallengeAnswers> {
+        crate::acme::ChallengeAnswers::new()
+    }
+
+    /// A tls-alpn-01 response is a base64url SHA-256 digest, not free text: it
+    /// is built into a certificate the moment it is published.
+    fn fake_response(kind: ChallengeKind) -> String {
+        match kind {
+            ChallengeKind::Http01 => "resp-http-01".to_string(),
+            ChallengeKind::TlsAlpn01 => base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                [9u8; 32],
+            ),
+        }
     }
 
     /// A CA that publishes both challenge types, then signs or fails.
@@ -292,7 +325,7 @@ mod tests {
                         &Challenge {
                             kind,
                             token: format!("tok-{}", kind.as_str()),
-                            response: format!("resp-{}", kind.as_str()),
+                            response: fake_response(kind),
                         },
                     )
                     .await?;
@@ -307,7 +340,7 @@ mod tests {
                         &Challenge {
                             kind,
                             token: format!("tok-{}", kind.as_str()),
-                            response: format!("resp-{}", kind.as_str()),
+                            response: fake_response(kind),
                         },
                     )
                     .await?;
@@ -340,7 +373,7 @@ mod tests {
         let a = identity("edge-a");
         let b = identity("edge-b");
         let store = store_with(&[&a, &b]).await;
-        let order = Issuer::new(&store, &a, "dir")
+        let order = Issuer::new(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::new(), "example.com", now())
             .await
             .unwrap();
@@ -356,42 +389,30 @@ mod tests {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
         // Fails after publishing — exactly the window the CA verifies in.
-        let _ = Issuer::new(&store, &a, "dir")
+        let _ = Issuer::new(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::failing(), "example.com", now())
             .await;
 
+        let active = store.active_challenges().await.unwrap();
+        let kinds: Vec<&str> = active.iter().map(|c| c.kind.as_str()).collect();
         assert_eq!(
-            store
-                .active_challenge("example.com", "tok-http-01")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("resp-http-01")
-        );
-        assert_eq!(
-            store.active_tls_alpn_challenges().await.unwrap(),
-            vec![("example.com".to_string(), "resp-tls-alpn-01".to_string())],
+            kinds,
+            ["http-01", "tls-alpn-01"],
             "both challenge types must be answerable; the CA chooses"
         );
+        assert!(active.iter().all(|c| c.host == "example.com"));
     }
 
     #[tokio::test]
     async fn answers_stop_being_served_once_the_ca_accepts() {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
-        Issuer::new(&store, &a, "dir")
+        Issuer::new(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::new(), "example.com", now())
             .await
             .unwrap();
 
-        assert_eq!(
-            store
-                .active_challenge("example.com", "tok-http-01")
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(store.active_tls_alpn_challenges().await.unwrap().is_empty());
+        assert!(store.active_challenges().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -399,7 +420,8 @@ mod tests {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
         let ca = FakeCa::new();
-        let issuer = Issuer::new(&store, &a, "dir");
+        let answers = answers();
+        let issuer = Issuer::new(&store, &answers, &a, "dir");
         issuer
             .ensure_certificate(&ca, "example.com", now())
             .await
@@ -419,7 +441,8 @@ mod tests {
     async fn a_failure_is_persisted_and_backed_off() {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
-        let issuer = Issuer::new(&store, &a, "dir");
+        let answers = answers();
+        let issuer = Issuer::new(&store, &answers, &a, "dir");
 
         assert!(issuer
             .ensure_certificate(&FakeCa::failing(), "example.com", now())
@@ -448,7 +471,7 @@ mod tests {
     async fn a_resumed_order_reuses_the_key_it_already_sealed() {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
-        let _ = Issuer::new(&store, &a, "dir")
+        let _ = Issuer::new(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::failing(), "example.com", now())
             .await;
         let first = store
@@ -461,7 +484,7 @@ mod tests {
         // Past the backoff, the retry must not mint a second key: the peers
         // already hold sealed copies of the first.
         let later = first.retry_at.unwrap() + 1;
-        Issuer::new(&store, &a, "dir")
+        Issuer::new(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::new(), "example.com", later)
             .await
             .unwrap();
@@ -481,12 +504,12 @@ mod tests {
         let a = identity("edge-a");
         let b = identity("edge-b");
         let store = store_with(&[&a, &b]).await;
-        Issuer::new(&store, &a, "dir")
+        Issuer::new(&store, &answers(), &a, "dir")
             .persist_account(b"{\"credentials\":\"opaque\"}")
             .await
             .unwrap();
 
-        let loaded = Issuer::new(&store, &b, "dir")
+        let loaded = Issuer::new(&store, &answers(), &b, "dir")
             .load_account_credentials()
             .await
             .unwrap()
@@ -498,13 +521,13 @@ mod tests {
     async fn an_edge_with_no_sealed_copy_says_so_rather_than_registering_again() {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
-        Issuer::new(&store, &a, "dir")
+        Issuer::new(&store, &answers(), &a, "dir")
             .persist_account(b"creds")
             .await
             .unwrap();
 
         let stranger = identity("edge-z");
-        let error = Issuer::new(&store, &stranger, "dir")
+        let error = Issuer::new(&store, &answers(), &stranger, "dir")
             .load_account_credentials()
             .await
             .expect_err("registering a second account would be worse than failing");

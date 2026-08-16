@@ -114,11 +114,25 @@ async fn main() -> anyhow::Result<()> {
         _ => None,
     };
 
+    // Only advertised when HTTP/3 is actually being answered, on the port the
+    // TLS listener uses — a client that acts on this and finds nothing has paid
+    // a round trip for the privilege.
+    let alt_svc = cfg
+        .h3
+        .then(|| cfg.https_addr.rsplit(':').next().unwrap_or("443"))
+        .and_then(|port| http::HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400")).ok());
+
+    // One set of challenge answers, shared by everything that has to serve one:
+    // the request path for HTTP-01, the resolver for TLS-ALPN-01, and the
+    // issuance loop that refreshes both.
+    let challenges = acme::ChallengeAnswers::new();
+
     let engine = Engine::new(
         Arc::clone(&routes),
         cfg.request_limits,
         cfg.max_body_bytes,
-        acme_store.clone(),
+        alt_svc,
+        Arc::clone(&challenges),
     );
 
     // Route synchronization. Readiness means "there is a routing table", so an
@@ -156,7 +170,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Built before the management listener so certificate expiry is reportable
     // from the first scrape, whether or not issuance ever populates it.
-    let resolver = certs::DynamicCertResolver::new();
+    let resolver = certs::DynamicCertResolver::new(Arc::clone(&challenges));
 
     let (mgmt_listener, mgmt_addr) = listen::bind(&cfg.mgmt_addr).await?;
     info!(addr = %mgmt_addr, "management listener");
@@ -202,6 +216,24 @@ async fn main() -> anyhow::Result<()> {
         )));
     }
 
+    if cfg.h3 && !cfg.https_addr.is_empty() {
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(certs::quic_server_config(
+            Arc::clone(&resolver),
+        ))
+        .map_err(|error| anyhow::anyhow!("quic tls configuration: {error}"))?;
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+            cfg.https_addr.parse()?,
+        )?;
+        info!(addr = %cfg.https_addr, "quic listener (h3, udp)");
+        listeners.push(tokio::spawn(listen::serve_h3(
+            Arc::clone(&engine),
+            endpoint,
+            cfg.connection_limits,
+            shutdown_rx.clone(),
+        )));
+    }
+
     if let (Some(store), Some(directory)) = (acme_store, cfg.acme_directory_url.clone()) {
         let identity = Arc::new(acme::identity::load_or_create(
             &cfg.edge_id,
@@ -214,6 +246,7 @@ async fn main() -> anyhow::Result<()> {
             store,
             identity,
             Arc::new(Activator::new(Arc::clone(&resolver))),
+            Arc::clone(&challenges),
             Arc::clone(&engine.metrics),
             acme::control::Settings {
                 directory: Directory {

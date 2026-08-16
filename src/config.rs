@@ -22,6 +22,10 @@ pub struct Config {
     pub https_addr: String,
     /// Private management listener. Bind to a private interface only.
     pub mgmt_addr: String,
+    /// Answer HTTP/3 on the TLS listener's address over UDP. Off by default:
+    /// it needs UDP through the load balancer, and advertising a path that is
+    /// blocked costs every client a failed attempt before it falls back.
+    pub h3: bool,
 
     /// This edge's X25519 identity. Created on first run; never uploaded.
     pub identity_key_path: PathBuf,
@@ -90,6 +94,7 @@ impl Config {
             http_addr: env_or("NARU_HTTP_ADDR", "0.0.0.0:8080"),
             https_addr: env_or("NARU_HTTPS_ADDR", ""),
             mgmt_addr: env_or("NARU_MGMT_ADDR", "127.0.0.1:9090"),
+            h3: env_bool("NARU_H3", false)?,
             identity_key_path: env("NARU_IDENTITY_KEY")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workdir.join("identity.key")),
@@ -226,6 +231,11 @@ impl Config {
         }
         if self.mgmt_addr.is_empty() {
             anyhow::bail!("NARU_MGMT_ADDR must not be empty");
+        }
+        // HTTP/3 rides the TLS listener's address over UDP, so there has to be
+        // one to ride.
+        if self.h3 && self.https_addr.is_empty() {
+            anyhow::bail!("NARU_H3 requires NARU_HTTPS_ADDR");
         }
         Ok(())
     }

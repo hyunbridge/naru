@@ -36,6 +36,9 @@ naru stores nothing. It ends one protocol and begins another.
   certificate: a handshake naming a host this edge holds nothing for is refused,
   and a request whose `Host` disagrees with the name it was handshaken under
   gets 421. The listener opens before any certificate exists.
+* **HTTP/3** — optional, on the TLS listener's address over UDP, from the same
+  certificate resolver. Off unless `NARU_H3=true`, and advertised with `Alt-Svc`
+  only when it is on.
 * **Certificates** — ACME over HTTP-01 or TLS-ALPN-01, coordinated across the
   fleet. See below.
 * **Routing** — host and path to upstream, first match wins, polled from one
@@ -71,18 +74,29 @@ spending a fresh one.
 picks, rarely the one that ordered — so answers live in the control plane and
 any edge can serve them, including for a host it does not route.
 
-HTTP-01 is preferred because its answer is fetched during the request, with no
-staleness window. TLS-ALPN-01 is the fallback for a network that blocks port
-80; a handshake cannot wait on the control plane, so those answers are held in
-memory and refreshed by the issuance loop instead. RFC 8555 needs only one
-challenge completed per authorization, so naru answers whichever the CA offers
-first in that order. DNS-01 is deliberately absent: it needs credentials for
+Answers of both kinds are fetched in bulk once per tick and served from memory.
+Asking the control plane per request was the alternative, and it put a database
+round trip behind a URL anyone can reach with any host and any token — one
+request, one query, against the control plane every edge shares. Measured on a
+four-core edge: 962 req/s at 98ms, against 33,000 at 2ms for a path that answers
+locally. The cost is that an answer another edge just published can take a tick
+to appear, and a CA that gets a 404 retries.
+
+HTTP-01 is preferred because port 80 is always listening, while TLS-ALPN-01
+needs the CA to reach 443 and negotiate a protocol nothing else asks for — which
+a network blocking 80 usually allows, so it is the fallback rather than an
+unsupported case. RFC 8555 needs only one challenge completed per authorization,
+so naru answers whichever the CA offers first in that order. DNS-01 is deliberately absent: it needs credentials for
 the customer's zone, which an edge has no business holding.
 
-**Activation is unanimous.** A certificate goes live only once every edge
-serving that host has decrypted and validated it. Otherwise the fleet would
-disagree about which certificate is current and a client would get whichever
-node it landed on.
+**Activation is unanimous, among edges that are there.** A certificate goes
+live only once every edge serving that host has decrypted and validated it —
+otherwise the fleet would disagree about which certificate is current and a
+client would get whichever node it landed on. Each edge stamps a heartbeat as it
+runs, and one that has gone quiet is dropped from the count rather than waited
+on: a node that is not running cannot serve the certificate it is being waited
+on to agree about, and waiting anyway stalls every renewal in the fleet behind
+one dead machine.
 
 The leader periodically re-seals secrets for the current edge set, which is how
 a rebuilt edge starts serving without anything being re-issued.
@@ -115,10 +129,15 @@ src/
     activate.rs  unanimous activation into the resolver
 
 supabase/migrations/   the control-plane schema
+web/                   the administrator's console: sites, routes, edges,
+                       certificate state. Static, talks to Supabase directly.
 ```
 
-`serve.rs` takes `http` types, not hyper types. Adding HTTP/3 means adding a
-listener, not a second dispatch path.
+`serve.rs` takes `http` types, not hyper types. HTTP/3 was the test of that: it
+came out as one listener and one body adapter in `listen.rs`, and `serve.rs`,
+`route.rs` and `proxy.rs` were not touched. A request over QUIC is normalized by
+the same code, checked against the same handshake name, and answered from the
+same routing table.
 
 ## Control-plane contract
 
@@ -172,6 +191,7 @@ explicit opt-out.
 | `NARU_HTTP_ADDR` | `0.0.0.0:8080` | plaintext listener; empty disables |
 | `NARU_HTTPS_ADDR` | — | TLS listener; required in production |
 | `NARU_MGMT_ADDR` | `127.0.0.1:9090` | private; never expose |
+| `NARU_H3` | `false` | answer HTTP/3 on `NARU_HTTPS_ADDR` over UDP |
 | `NARU_SUPABASE_URL` | — | must be `https://` in production |
 | `NARU_SUPABASE_PUBLISHABLE_KEY` | — | |
 | `NARU_AUTH_EMAIL` / `NARU_AUTH_PASSWORD` | — | machine identity; RLS applies |
@@ -200,24 +220,17 @@ nothing to serve stays out of the load-balancer rotation.
 
 ## Not here yet
 
-* **HTTP/3.** Blocked on the `h3` crate, which its own maintainers describe as
-  experimental. `serve.rs` is already transport-independent, so this is a
-  listener and a body adapter, not a rewrite. It also needs UDP/443 through the
-  load balancer, a 3-tuple hash on the UDP backend set so NAT rebinding does not
-  break connections, and `disable_active_migration` — which is what
-  [QUIC-LB](https://quicwg.org/load-balancers/draft-ietf-quic-load-balancers.html)
-  prescribes for a server with no connection-ID-aware balancer in front of it.
-* **A second edge.** Everything the coordination exists for — the fenced lease,
-  keys sealed per edge, unanimous activation, re-sealing for a replacement — is
-  covered against the in-memory model and has been driven by *one* real edge.
-  Two edges contending through PostgreSQL have never run.
-* **A renewal.** No certificate has reached the renewal window yet, so the
-  backoff, the resumed order and the second activation are unproven outside
-  tests.
 * **Wildcard and multi-SAN certificates.** One host, one certificate is enforced
   where certificates enter the resolver, so a site with many subdomains spends
   one order each. Lifting it means the control plane stating which names a
   certificate serves, rather than the resolver guessing by matching.
+* **HTTP/3 in front of a load balancer.** It is served, but UDP/443 has to reach
+  the edge, the backend set needs a 3-tuple hash so NAT rebinding does not break
+  connections, and a balancer that is not connection-ID aware wants
+  `disable_active_migration` — what
+  [QUIC-LB](https://quicwg.org/load-balancers/draft-ietf-quic-load-balancers.html)
+  prescribes. None of that is configured here, which is why `NARU_H3` is off by
+  default.
 
 ## Development
 

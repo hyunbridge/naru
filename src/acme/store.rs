@@ -126,10 +126,21 @@ pub trait AcmeStore: Send + Sync {
     /// Register this edge's identity public key. Idempotent.
     async fn enroll_edge(&self, edge_id: &str, public_key: &[u8]) -> Result<()>;
 
+    /// Say this edge is still running. Activation waits only for edges that
+    /// have said so recently, so an edge that stops calling this stops holding
+    /// up the fleet's renewals.
+    async fn heartbeat(&self) -> Result<()>;
+
     /// Every active edge's public key — the recipient set for sealing.
+    ///
+    /// Liveness is deliberately *not* applied here. Sealing to an edge that is
+    /// down wastes one ciphertext; omitting one locks it out for good, since
+    /// re-sealing a secret requires being able to decrypt it first.
     async fn edge_public_keys(&self) -> Result<Vec<EdgeKey>>;
 
-    /// Active edges serving `host`. Activation waits for all of these.
+    /// Active *and live* edges serving `host`. Activation waits for these, and
+    /// only these: a node that is not running cannot serve what it is being
+    /// waited on to agree about.
     async fn edge_public_keys_for_host(&self, host: &str) -> Result<Vec<EdgeKey>> {
         let _ = host;
         self.edge_public_keys().await
@@ -165,13 +176,14 @@ pub trait AcmeStore: Send + Sync {
     async fn update_order(&self, order: &AcmeOrder) -> Result<()>;
 
     async fn upsert_challenge(&self, challenge: &AcmeChallenge) -> Result<()>;
-    /// The HTTP-01 answer for an active, unexpired challenge.
-    async fn active_challenge(&self, host: &str, token: &str) -> Result<Option<String>>;
-    /// Every active TLS-ALPN-01 challenge, as `(host, digest)`.
+
+    /// Every active, unexpired answer of either kind.
     ///
-    /// Fetched in bulk rather than per host: a TLS handshake cannot wait on the
-    /// control plane, so each edge keeps these locally and answers from memory.
-    async fn active_tls_alpn_challenges(&self) -> Result<Vec<(String, String)>>;
+    /// In bulk, once per tick, never per request. A TLS handshake cannot wait on
+    /// the control plane, and neither should an HTTP request: a per-token lookup
+    /// on the serving path is a database query any unauthenticated client can
+    /// ask for, against the control plane the whole fleet shares.
+    async fn active_challenges(&self) -> Result<Vec<AcmeChallenge>>;
 
     /// Record that this edge decrypted and validated a certificate.
     async fn record_cert_validated(&self, order_id: &str, edge_id: &str) -> Result<()>;
@@ -202,6 +214,14 @@ impl AcmeStore for SupabaseStore {
                 "naru_edge_enroll",
                 &serde_json::json!({ "p_edge_id": edge_id, "p_public_key": B64.encode(public_key) }),
             )
+            .await?;
+        Ok(())
+    }
+
+    async fn heartbeat(&self) -> Result<()> {
+        let _: serde_json::Value = self
+            .client
+            .rpc("naru_edge_heartbeat", &serde_json::json!({}))
             .await?;
         Ok(())
     }
@@ -359,30 +379,30 @@ impl AcmeStore for SupabaseStore {
         Ok(())
     }
 
-    async fn active_challenge(&self, host: &str, token: &str) -> Result<Option<String>> {
-        Ok(self
-            .client
-            .rpc(
-                "naru_edge_active_challenge",
-                &serde_json::json!({ "p_host": host, "p_token": token }),
-            )
-            .await?)
-    }
-
-    async fn active_tls_alpn_challenges(&self) -> Result<Vec<(String, String)>> {
+    async fn active_challenges(&self) -> Result<Vec<AcmeChallenge>> {
         #[derive(Deserialize)]
         struct Row {
+            kind: String,
             host: String,
+            token: String,
             response: String,
         }
         let rows: Vec<Row> = self
             .client
-            .rpc(
-                "naru_edge_active_tls_alpn_challenges",
-                &serde_json::json!({}),
-            )
+            .rpc("naru_edge_active_challenges", &serde_json::json!({}))
             .await?;
-        Ok(rows.into_iter().map(|r| (r.host, r.response)).collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| AcmeChallenge {
+                order_id: None,
+                kind: row.kind,
+                host: row.host,
+                token: row.token,
+                response: row.response,
+                status: "ACTIVE".to_string(),
+                expires_at: 0,
+            })
+            .collect())
     }
 
     async fn record_cert_validated(&self, order_id: &str, edge_id: &str) -> Result<()> {
@@ -461,6 +481,12 @@ impl AcmeStore for InMemoryStore {
             edge_id: edge_id.to_string(),
             public_key: public_key.to_vec(),
         });
+        Ok(())
+    }
+
+    /// Liveness is enforced by the control plane, not modelled here; see the
+    /// note on this type.
+    async fn heartbeat(&self) -> Result<()> {
         Ok(())
     }
 
@@ -602,27 +628,18 @@ impl AcmeStore for InMemoryStore {
         Ok(())
     }
 
-    async fn active_challenge(&self, host: &str, token: &str) -> Result<Option<String>> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
-            .challenges
-            .get(&(host.to_string(), token.to_string()))
-            .filter(|c| c.status == "ACTIVE" && c.kind == "http-01")
-            .map(|c| c.response.clone()))
-    }
-
-    async fn active_tls_alpn_challenges(&self) -> Result<Vec<(String, String)>> {
-        Ok(self
+    async fn active_challenges(&self) -> Result<Vec<AcmeChallenge>> {
+        let mut active: Vec<AcmeChallenge> = self
             .inner
             .lock()
             .unwrap()
             .challenges
             .values()
-            .filter(|c| c.status == "ACTIVE" && c.kind == "tls-alpn-01")
-            .map(|c| (c.host.clone(), c.response.clone()))
-            .collect())
+            .filter(|c| c.status == "ACTIVE")
+            .cloned()
+            .collect();
+        active.sort_by(|a, b| (&a.host, &a.token).cmp(&(&b.host, &b.token)));
+        Ok(active)
     }
 
     async fn record_cert_validated(&self, order_id: &str, edge_id: &str) -> Result<()> {
@@ -701,19 +718,9 @@ mod tests {
             expires_at: 0,
         };
         store.upsert_challenge(&challenge).await.unwrap();
-        assert_eq!(
-            store
-                .active_challenge("a.example", "tok")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("tok.thumb")
-        );
+        assert_eq!(store.active_challenges().await.unwrap().len(), 1);
         challenge.status = "VALID".into();
         store.upsert_challenge(&challenge).await.unwrap();
-        assert_eq!(
-            store.active_challenge("a.example", "tok").await.unwrap(),
-            None
-        );
+        assert!(store.active_challenges().await.unwrap().is_empty());
     }
 }

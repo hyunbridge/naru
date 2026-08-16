@@ -37,6 +37,7 @@ pub async fn run(
     store: Arc<dyn AcmeStore>,
     identity: Arc<Identity>,
     activator: Arc<Activator>,
+    answers: Arc<crate::acme::ChallengeAnswers>,
     metrics: Arc<crate::serve::Metrics>,
     settings: Settings,
 ) {
@@ -82,6 +83,13 @@ pub async fn run(
             }
         }
 
+        // Before anything else: an edge that has gone quiet is one the others
+        // must stop waiting on, and an edge that is here must say so before it
+        // asks them to wait on it.
+        if let Err(error) = store.heartbeat().await {
+            warn!(%error, "heartbeat failed; peers may stop counting this edge");
+        }
+
         let hosts = match store.acme_hosts().await {
             Ok(hosts) => hosts,
             Err(error) => {
@@ -104,7 +112,7 @@ pub async fn run(
                     last_reseal = now;
                 }
                 drive_issuance(
-                    store_ref, &mut lease, &identity, &metrics, &settings, &hosts, now,
+                    store_ref, &mut lease, &identity, &answers, &metrics, &settings, &hosts, now,
                 )
                 .await;
             }
@@ -112,21 +120,12 @@ pub async fn run(
             Err(error) => warn!(%error, "issuance lease step failed"),
         }
 
-        // Every edge, holder or not, keeps the TLS-ALPN-01 answers locally: the
-        // CA may validate against any of them, and a TLS handshake cannot wait
-        // on the control plane. This is the one reason HTTP-01 is preferred —
-        // its answer is fetched during the request, with no refresh window.
-        match store.active_tls_alpn_challenges().await {
-            Ok(challenges) => {
-                for (host, digest) in &challenges {
-                    if let Err(error) = activator.resolver().install_challenge(host, digest) {
-                        warn!(%error, %host, "could not install a tls-alpn-01 answer");
-                    }
-                }
-                let hosts: Vec<String> = challenges.into_iter().map(|(host, _)| host).collect();
-                activator.resolver().retain_challenges(&hosts);
-            }
-            Err(error) => warn!(%error, "cannot list tls-alpn-01 challenges"),
+        // Every edge, holder or not, keeps the answers it might be asked for:
+        // the CA validates against whichever edge the balancer picks, and
+        // neither a handshake nor a request should wait on the control plane.
+        match store.active_challenges().await {
+            Ok(challenges) => answers.replace(&challenges),
+            Err(error) => warn!(%error, "cannot list challenge answers"),
         }
 
         // A certificate a peer issued becomes live here only once this edge has
@@ -188,16 +187,20 @@ async fn reseal_secrets(
 }
 
 /// Lease holder only: resolve the account, then issue or renew each host.
+// Every argument here is a distinct collaborator with a distinct lifetime;
+// bundling them into a struct would move the list rather than shorten it.
+#[allow(clippy::too_many_arguments)]
 async fn drive_issuance(
     store: &dyn AcmeStore,
     lease: &mut LeaseHolder<'_, dyn AcmeStore>,
     identity: &Identity,
+    answers: &crate::acme::ChallengeAnswers,
     metrics: &crate::serve::Metrics,
     settings: &Settings,
     hosts: &[String],
     now: u64,
 ) {
-    let issuer = Issuer::new(store, identity, &settings.directory.url);
+    let issuer = Issuer::new(store, answers, identity, &settings.directory.url);
 
     let ca: Box<dyn CertificateAuthority> = match issuer.load_account_credentials().await {
         Ok(Some(credentials)) => match ca::restore(&settings.directory, &credentials).await {

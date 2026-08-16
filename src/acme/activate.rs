@@ -33,10 +33,6 @@ impl Activator {
         }
     }
 
-    pub fn resolver(&self) -> &Arc<DynamicCertResolver> {
-        &self.resolver
-    }
-
     pub fn active_order_for(&self, host: &str) -> Option<String> {
         self.active.lock().unwrap().get(host).cloned()
     }
@@ -205,8 +201,8 @@ mod tests {
             .unwrap();
 
         let hosts = vec!["example.com".to_string()];
-        let resolver_a = DynamicCertResolver::new();
-        let resolver_b = DynamicCertResolver::new();
+        let resolver_a = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
+        let resolver_b = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         let act_a = Activator::new(Arc::clone(&resolver_a));
         let act_b = Activator::new(Arc::clone(&resolver_b));
 
@@ -246,7 +242,7 @@ mod tests {
             .await
             .unwrap();
 
-        let resolver = DynamicCertResolver::new();
+        let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         let activator = Activator::new(Arc::clone(&resolver));
         activator
             .activate_ready(&store, &a, "dir", &["example.com".to_string()], now())
@@ -266,7 +262,7 @@ mod tests {
         order.not_after = Some(now() + 86_400); // the order lies; the chain does not
         store.create_order(&order).await.unwrap();
 
-        let resolver = DynamicCertResolver::new();
+        let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         let activator = Activator::new(Arc::clone(&resolver));
         activator
             .activate_ready(&store, &a, "dir", &["example.com".to_string()], now())

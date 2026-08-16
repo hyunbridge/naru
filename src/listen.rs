@@ -5,6 +5,8 @@
 //! transport is a new listener rather than a second dispatch path.
 
 use crate::serve::{ConnectionLimits, Engine, ResponseBody};
+use bytes::{Buf, Bytes};
+use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -97,6 +99,113 @@ pub async fn serve_tls(
         }
     })
     .await
+}
+
+/// Accept QUIC connections and answer HTTP/3 on them.
+///
+/// The claim `serve.rs` has been making — that a third transport is a listener
+/// and a body adapter, not a second dispatch path — is discharged here. Nothing
+/// below `Engine` knows this exists: the request arrives as the same `http`
+/// parts, the response leaves as the same body.
+pub async fn serve_h3(
+    engine: Arc<Engine>,
+    endpoint: quinn::Endpoint,
+    limits: ConnectionLimits,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let slots = Arc::new(Semaphore::new(limits.max_connections as usize));
+    loop {
+        tokio::select! {
+            accepted = endpoint.accept() => {
+                let Some(incoming) = accepted else { break };
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
+                let engine = Arc::clone(&engine);
+                tokio::spawn(async move {
+                    let _slot = permit;
+                    if let Err(error) = serve_quic_connection(engine, incoming).await {
+                        tracing::debug!(%error, "http/3 connection ended");
+                    }
+                });
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+            }
+        }
+    }
+    // Tell peers to stop using this endpoint, then let in-flight streams drain.
+    endpoint.close(0u32.into(), b"shutting down");
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, endpoint.wait_idle()).await;
+    Ok(())
+}
+
+async fn serve_quic_connection(
+    engine: Arc<Engine>,
+    incoming: quinn::Incoming,
+) -> anyhow::Result<()> {
+    let connection = incoming.await?;
+    let peer = connection.remote_address().ip();
+    // The name the certificate was chosen for, exactly as on TCP, so the same
+    // host check applies to a transport that never sees a TLS record.
+    let sni: Option<Arc<str>> = connection
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.server_name.clone())
+        .map(|name| name.to_ascii_lowercase().into());
+
+    let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection)).await?;
+    while let Some(resolver) = h3.accept().await? {
+        let engine = Arc::clone(&engine);
+        let sni = sni.clone();
+        tokio::spawn(async move {
+            if let Err(error) = serve_h3_request(engine, resolver, peer, sni).await {
+                tracing::debug!(%error, "http/3 request failed");
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn serve_h3_request(
+    engine: Arc<Engine>,
+    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    peer: IpAddr,
+    sni: Option<Arc<str>>,
+) -> anyhow::Result<()> {
+    let (request, stream) = resolver.resolve_request().await?;
+    let (mut send, recv) = stream.split();
+    let (parts, _) = request.into_parts();
+
+    // The body adapter. h3 hands over buffers; `Engine` wants an `http_body`.
+    // The `Option` in the state is what ends the stream after an error, rather
+    // than polling a broken stream forever.
+    let body = StreamBody::new(futures_util::stream::unfold(
+        Some(recv),
+        |state| async move {
+            let mut recv = state?;
+            match recv.recv_data().await {
+                Ok(Some(mut buf)) => {
+                    let chunk = buf.copy_to_bytes(buf.remaining());
+                    Some((Ok(hyper::body::Frame::data(chunk)), Some(recv)))
+                }
+                Ok(None) => None,
+                Err(error) => Some((Err(std::io::Error::other(error)), None)),
+            }
+        },
+    ));
+
+    let response = engine
+        .handle_secure(parts, body, peer, sni.as_deref())
+        .await;
+    let (parts, mut body) = response.into_parts();
+    send.send_response(http::Response::from_parts(parts, ()))
+        .await?;
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame?.into_data() {
+            send.send_data(data).await?;
+        }
+    }
+    send.finish().await?;
+    Ok(())
 }
 
 fn http1_builder(limits: &ConnectionLimits) -> http1::Builder {
@@ -197,6 +306,7 @@ mod tests {
             },
             1024,
             None,
+            crate::acme::ChallengeAnswers::new(),
         );
         let (listener, addr) = bind("127.0.0.1:0").await.unwrap();
         let (tx, rx) = watch::channel(false);

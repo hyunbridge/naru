@@ -93,8 +93,12 @@ pub struct Engine {
     pub metrics: Arc<Metrics>,
     pub limits: RequestLimits,
     pub max_body_bytes: u64,
-    /// Challenge lookup. Absent when issuance is not configured.
-    challenges: Option<Arc<dyn crate::acme::store::AcmeStore>>,
+    /// Advertises HTTP/3 when it is being served. Absent otherwise: a client
+    /// told about a transport it cannot reach spends a round trip finding out.
+    alt_svc: Option<http::HeaderValue>,
+    /// HTTP-01 answers, refreshed by the issuance loop. Empty when issuance is
+    /// off, which answers 404 without a special case.
+    challenges: Arc<crate::acme::ChallengeAnswers>,
     client: reqwest::Client,
 }
 
@@ -103,39 +107,39 @@ impl Engine {
         routes: Arc<RouteStore>,
         limits: RequestLimits,
         max_body_bytes: u64,
-        challenges: Option<Arc<dyn crate::acme::store::AcmeStore>>,
+        alt_svc: Option<http::HeaderValue>,
+        challenges: Arc<crate::acme::ChallengeAnswers>,
     ) -> Arc<Engine> {
         Arc::new(Engine {
             routes,
             metrics: Arc::new(Metrics::default()),
             limits,
             max_body_bytes,
+            alt_svc,
             challenges,
             client: crate::proxy::client(),
         })
     }
 
-    /// Answer an HTTP-01 challenge from the control plane.
+    /// Answer an HTTP-01 challenge from memory.
     ///
-    /// The CA reaches whichever edge the load balancer picks, which is rarely
-    /// the one that created the order — so the answer lives in the control
-    /// plane rather than in the issuing edge's memory. This is the one
-    /// control-plane lookup on a serving path, and it is reachable only under
-    /// the well-known prefix.
-    async fn acme_response(
+    /// The CA reaches whichever edge the load balancer picks, rarely the one
+    /// that created the order, so answers are published to the control plane —
+    /// but they are *read* from a set the issuance loop refreshes in bulk. This
+    /// path is reachable by anyone, so it must not be able to ask the control
+    /// plane for anything.
+    fn acme_response(
         &self,
         request: &Request,
         token: &str,
         head: bool,
     ) -> http::Response<ResponseBody> {
-        let key_authorization = match &self.challenges {
-            Some(store) if request.is_safe() => {
-                store.active_challenge(&request.host.name, token).await
-            }
-            _ => Ok(None),
-        };
+        let key_authorization = request
+            .is_safe()
+            .then(|| self.challenges.http01(&request.host.name, token))
+            .flatten();
         match key_authorization {
-            Ok(Some(key_authorization)) => {
+            Some(key_authorization) => {
                 self.metrics.acme_served.fetch_add(1, Ordering::Relaxed);
                 let body = key_authorization.into_bytes();
                 http::Response::builder()
@@ -148,11 +152,7 @@ impl Engine {
                     .body(if head { empty() } else { full(body) })
                     .unwrap_or_else(|_| status_response(500))
             }
-            Ok(None) => status_response(404),
-            Err(error) => {
-                tracing::warn!(%error, host = %request.host.name, "challenge lookup failed");
-                status_response(503)
-            }
+            None => status_response(404),
         }
     }
 
@@ -201,7 +201,7 @@ impl Engine {
         // Issuance takes precedence over routing: a host whose upstream is
         // misconfigured must still be able to renew its certificate.
         if let Some(token) = acme_challenge_token(&request.path) {
-            let response = self.acme_response(&request, token, is_head(&parts)).await;
+            let response = self.acme_response(&request, token, is_head(&parts));
             return self.finish_secure(response, response_headers.as_deref());
         }
 
@@ -269,6 +269,13 @@ impl Engine {
         if let Some(overrides) = overrides {
             crate::apply_header_mutations(response.headers_mut(), overrides);
         }
+        // naru strips the origin's `alt-svc` because an origin must not send
+        // clients somewhere that is not this edge. The same reasoning is why
+        // this edge sets its own: it is the only party that knows where it can
+        // be reached.
+        if let Some(value) = &self.alt_svc {
+            response.headers_mut().insert("alt-svc", value.clone());
+        }
         self.finish(response)
     }
 
@@ -288,7 +295,7 @@ impl Engine {
             Err(error) => return self.finish(status_response(error.status())),
         };
         if let Some(token) = acme_challenge_token(&request.path) {
-            let response = self.acme_response(&request, token, is_head(parts)).await;
+            let response = self.acme_response(&request, token, is_head(parts));
             return self.finish(response);
         }
         let table = self.routes.current();
@@ -460,18 +467,14 @@ pub struct ConnectionLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acme::store::AcmeStore;
     use crate::route::{Matcher, Route, RouteTable, Upstream};
     use std::collections::HashMap;
 
     fn engine_with(host: &str) -> Arc<Engine> {
-        engine(host, None)
+        engine(host, crate::acme::ChallengeAnswers::new())
     }
 
-    fn engine(
-        host: &str,
-        challenges: Option<Arc<dyn crate::acme::store::AcmeStore>>,
-    ) -> Arc<Engine> {
+    fn engine(host: &str, challenges: Arc<crate::acme::ChallengeAnswers>) -> Arc<Engine> {
         let store = Arc::new(RouteStore::new());
         let mut hosts = HashMap::new();
         hosts.insert(
@@ -511,6 +514,7 @@ mod tests {
                 max_header_bytes: 16384,
             },
             1024,
+            None,
             challenges,
         )
     }
@@ -668,21 +672,18 @@ mod tests {
     /// saw the order must still answer — including on a host it does not route.
     #[tokio::test]
     async fn any_edge_answers_a_published_challenge() {
-        let store = Arc::new(crate::acme::store::InMemoryStore::new());
-        store
-            .upsert_challenge(&crate::acme::store::AcmeChallenge {
-                order_id: None,
-                kind: "http-01".into(),
-                host: "new.example".into(),
-                token: "tok".into(),
-                response: "tok.thumbprint".into(),
-                status: "ACTIVE".into(),
-                expires_at: 0,
-            })
-            .await
-            .unwrap();
+        let answers = crate::acme::ChallengeAnswers::new();
+        answers.replace(&[crate::acme::store::AcmeChallenge {
+            order_id: None,
+            kind: "http-01".into(),
+            host: "new.example".into(),
+            token: "tok".into(),
+            response: "tok.thumbprint".into(),
+            status: "ACTIVE".into(),
+            expires_at: 0,
+        }]);
 
-        let engine = engine("example.com", Some(store));
+        let engine = engine("example.com", answers);
         let peer = "127.0.0.1".parse().unwrap();
         let response = engine
             .handle_plaintext(

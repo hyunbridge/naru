@@ -36,21 +36,21 @@ pub enum CertError {
 /// The diagnosability a catch-all bought is better served by `naru_certificates`
 /// and `naru_certificate_expiry_seconds` on the management listener, which name
 /// the hosts this edge can actually answer for.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DynamicCertResolver {
     /// Exact SNI name to certificate.
     by_host: RwLock<HashMap<String, Arc<CertifiedKey>>>,
-    /// TLS-ALPN-01 answers, by host.
-    ///
-    /// A TLS handshake cannot wait on the control plane, so these are kept
-    /// locally and refreshed by the issuance loop. They are served only to a
-    /// client negotiating `acme-tls/1`, which no real client does.
-    challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+    /// Challenge answers, shared with the serving path rather than kept here.
+    /// Both kinds come from one set; see [`crate::acme::ChallengeAnswers`].
+    challenges: Arc<crate::acme::ChallengeAnswers>,
 }
 
 impl DynamicCertResolver {
-    pub fn new() -> Arc<DynamicCertResolver> {
-        Arc::new(DynamicCertResolver::default())
+    pub fn new(challenges: Arc<crate::acme::ChallengeAnswers>) -> Arc<DynamicCertResolver> {
+        Arc::new(DynamicCertResolver {
+            by_host: RwLock::new(HashMap::new()),
+            challenges,
+        })
     }
 
     /// Install a certificate for one host, replacing any current one.
@@ -85,34 +85,6 @@ impl DynamicCertResolver {
         let key = certified_key(cert_pem, key_pem)?;
         self.by_host.write().unwrap().insert(host, Arc::new(key));
         Ok(())
-    }
-
-    /// Install the answer to a TLS-ALPN-01 challenge for one host.
-    pub fn install_challenge(&self, host: &str, digest_b64: &str) -> Result<(), CertError> {
-        let (cert_pem, key_pem) = crate::acme::ca::tls_alpn_certificate(host, digest_b64)
-            .map_err(|e| CertError::Mismatch(e.to_string()))?;
-        let key = certified_key(&cert_pem, &key_pem)?;
-        self.challenges
-            .write()
-            .unwrap()
-            .insert(host.to_ascii_lowercase(), Arc::new(key));
-        Ok(())
-    }
-
-    /// Replace the whole challenge set, dropping answers that are no longer
-    /// active so a stale one cannot be served.
-    pub fn retain_challenges(&self, hosts: &[String]) {
-        let keep: std::collections::HashSet<String> =
-            hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
-        self.challenges
-            .write()
-            .unwrap()
-            .retain(|host, _| keep.contains(host));
-    }
-
-    #[cfg(test)]
-    pub fn challenge_count(&self) -> usize {
-        self.challenges.read().unwrap().len()
     }
 
     /// Every installed host certificate's expiry, as `(host, not_after)` in
@@ -163,8 +135,7 @@ impl ResolvesServerCert for DynamicCertResolver {
             .alpn()
             .is_some_and(|mut offered| offered.any(|p| p == crate::acme::ca::ACME_TLS_ALPN))
         {
-            return name
-                .and_then(|name| self.challenges.read().unwrap().get(&name).map(Arc::clone));
+            return name.and_then(|name| self.challenges.tls_alpn01(&name));
         }
 
         let Some(name) = name else {
@@ -181,7 +152,7 @@ impl ResolvesServerCert for DynamicCertResolver {
     }
 }
 
-fn certified_key(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, CertError> {
+pub(crate) fn certified_key(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, CertError> {
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut cert_pem.as_bytes()).collect::<Result<_, _>>()?;
     if certs.is_empty() {
@@ -192,6 +163,20 @@ fn certified_key(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, CertErro
     let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| CertError::Mismatch(e.to_string()))?;
     Ok(CertifiedKey::new(certs, signing))
+}
+
+/// TLS for QUIC, from the same resolver that serves TCP.
+///
+/// TLS 1.3 only, because QUIC has no 1.2, and `h3` is the only protocol worth
+/// offering: HTTP/1.1 does not exist over QUIC, and a TLS-ALPN-01 validation is
+/// a TCP handshake. That the certificates come from the same resolver is the
+/// point — a host activates once and is served over both transports.
+pub fn quic_server_config(resolver: Arc<DynamicCertResolver>) -> rustls::ServerConfig {
+    let mut config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    config
 }
 
 /// Build the TLS configuration. rustls' defaults already exclude TLS 1.0/1.1;
@@ -232,7 +217,7 @@ mod tests {
 
     #[test]
     fn installing_for_a_host_folds_case_and_replaces() {
-        let resolver = DynamicCertResolver::new();
+        let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         assert!(!resolver.has_any());
         let (cert, key) = self_signed("a.example");
         resolver.install_for_host("A.EXAMPLE", &cert, &key).unwrap();
@@ -247,7 +232,7 @@ mod tests {
     /// map, so the rest of the edge may rely on it rather than assume it.
     #[test]
     fn a_certificate_covering_more_than_its_host_is_refused() {
-        let resolver = DynamicCertResolver::new();
+        let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         let (cert, key) = self_signed_for(vec!["a.example".into(), "b.example".into()]);
         assert!(matches!(
             resolver.install_for_host("a.example", &cert, &key),
@@ -277,7 +262,7 @@ mod tests {
     #[tokio::test]
     async fn a_handshake_for_an_unknown_name_is_refused() {
         let (cert_pem, key_pem) = self_signed("known.test");
-        let resolver = DynamicCertResolver::new();
+        let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         resolver
             .install_for_host("known.test", &cert_pem, &key_pem)
             .unwrap();
@@ -311,24 +296,8 @@ mod tests {
     }
 
     #[test]
-    fn a_challenge_answer_is_installed_and_pruned() {
-        let resolver = DynamicCertResolver::new();
-        let digest =
-            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [3u8; 32]);
-        resolver.install_challenge("A.EXAMPLE", &digest).unwrap();
-        resolver.install_challenge("b.example", &digest).unwrap();
-        assert_eq!(resolver.challenge_count(), 2);
-
-        // An answer no longer active must stop being served.
-        resolver.retain_challenges(&["a.example".to_string()]);
-        assert_eq!(resolver.challenge_count(), 1);
-        resolver.retain_challenges(&[]);
-        assert_eq!(resolver.challenge_count(), 0);
-    }
-
-    #[test]
     fn rejects_malformed_pem() {
-        let resolver = DynamicCertResolver::new();
+        let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         let (cert, key) = self_signed("a.example");
         assert!(resolver
             .install_for_host("a.example", "not a cert", &key)
@@ -340,7 +309,7 @@ mod tests {
 
     async fn handshake(version: &'static rustls::SupportedProtocolVersion) {
         let (cert_pem, key_pem) = self_signed("example.test");
-        let resolver = DynamicCertResolver::new();
+        let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         resolver
             .install_for_host("example.test", &cert_pem, &key_pem)
             .unwrap();

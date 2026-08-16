@@ -68,6 +68,12 @@ create table edges (
   public_key bytea not null check (octet_length(public_key) = 32),
   auth_user_id uuid unique references auth.users(id) on delete restrict,
   active boolean not null default true,
+  -- Liveness, which `active` is not. `active` is an operator's statement that
+  -- this edge belongs in the fleet; `last_seen_at` is the edge's own statement
+  -- that it is still running. Unanimous activation waits for edges that are
+  -- both, because an edge that is not there cannot serve the certificate it is
+  -- being waited on to agree about.
+  last_seen_at timestamptz not null default now(),
   enrolled_at timestamptz not null default now()
 );
 
@@ -228,8 +234,25 @@ begin
   if edge <> p_edge_id then
     raise exception 'an edge may only enroll its own identity' using errcode = '42501';
   end if;
-  update edges set public_key = decode(p_public_key, 'base64'), enrolled_at = now()
+  update edges set public_key = decode(p_public_key, 'base64'),
+                   enrolled_at = now(), last_seen_at = now()
   where id = edge;
+end $$;
+
+-- How long an edge may go without checking in before the fleet stops waiting on
+-- it. Deliberately generous: one issuance pass can run for a while against a
+-- slow CA, and this is stamped once per tick, so a tight window would call a
+-- busy edge dead. Waiting too long costs only a later activation, against the
+-- thirty days of slack the renewal window leaves.
+create function naru_edge_liveness_window() returns interval
+language sql immutable as $$ select interval '5 minutes' $$;
+
+create function naru_edge_heartbeat() returns void
+language plpgsql security definer set search_path = public, auth, pg_temp as $$
+declare edge text;
+begin
+  edge := naru_require_edge();
+  update edges set last_seen_at = now() where id = edge;
 end $$;
 
 create function naru_edge_public_keys()
@@ -238,7 +261,15 @@ language plpgsql stable security definer set search_path = public, auth, pg_temp
 begin
   perform naru_require_edge();
   return query
-  select e.id, encode(e.public_key, 'base64') from edges e where e.active order by e.id;
+  -- Every active edge, live or not, and deliberately not the set activation
+  -- counts. The two want opposite things. Sealing to an edge that turns out to
+  -- be down costs one ciphertext nobody opens; leaving one out locks it out of
+  -- a secret it cannot ask to be given again, because re-sealing requires
+  -- already being able to decrypt. An edge that is briefly slow to check in
+  -- must not lose its copy over it.
+  select e.id, encode(e.public_key, 'base64') from edges e
+  where e.active
+  order by e.id;
 end $$;
 
 -- The edges serving the site that owns `p_host`. Activation waits for these.
@@ -252,7 +283,8 @@ begin
   from edges e
   join site_edges se on se.edge_id = e.id
   join domains d on d.site_id = se.site_id
-  where e.active and d.host = p_host
+  where e.active and e.last_seen_at > now() - naru_edge_liveness_window()
+    and d.host = p_host
   order by e.id;
 end $$;
 
@@ -461,34 +493,24 @@ begin
         expires_at = excluded.expires_at;
 end $$;
 
--- The one control-plane lookup on a serving path. It returns an http-01 answer
--- and nothing else, for an active unexpired row only.
-create function naru_edge_active_challenge(p_host text, p_token text) returns text
-language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
-declare result text;
-begin
-  perform naru_require_edge();
-  select c.response into result from acme_challenges c
-  where c.host = p_host and c.token = p_token
-    and c.kind = 'http-01'
-    and c.status = 'ACTIVE'
-    and c.expires_at > extract(epoch from now());
-  return result;
-end $$;
-
--- Every active tls-alpn-01 answer. Fetched in bulk because a TLS handshake
--- cannot wait on the control plane: each edge keeps these in memory.
-create function naru_edge_active_tls_alpn_challenges()
-returns table (host text, response text)
+-- Every active answer, both kinds, in one call. Fetched once per tick by each
+-- edge and served from memory afterwards.
+--
+-- There used to be a per-token lookup here, called while answering the request.
+-- That put a database round trip on a path any unauthenticated client can reach
+-- with any host and any token: one request, one query, against the control plane
+-- every edge shares. Answers are few and change rarely, so holding them in
+-- memory costs nothing and removes the amplification entirely.
+create function naru_edge_active_challenges()
+returns table (kind text, host text, token text, response text)
 language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
 begin
   perform naru_require_edge();
   return query
-  select c.host, c.response from acme_challenges c
-  where c.kind = 'tls-alpn-01'
-    and c.status = 'ACTIVE'
+  select c.kind, c.host, c.token, c.response from acme_challenges c
+  where c.status = 'ACTIVE'
     and c.expires_at > extract(epoch from now())
-  order by c.host;
+  order by c.host, c.token;
 end $$;
 
 -- An edge votes only for itself: it is asserting that it holds and validated
@@ -511,6 +533,47 @@ begin
   perform naru_require_edge();
   return query
   select v.edge_id from cert_validations v where v.order_id = p_order_id::uuid order by v.edge_id;
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- Administration
+-- ---------------------------------------------------------------------------
+
+-- Issuance state for every domain, for the console.
+--
+-- The ACME tables still have no policy, and this deliberately selects neither
+-- `certificate` nor `encrypted_keys`: what an operator needs is whether a host
+-- has a working certificate, when it expires, and why it stopped renewing —
+-- none of which requires reading the thing itself. Without this the only place
+-- that answer existed was the management listener, on a private port, which is
+-- to say nowhere a person could look.
+--
+-- `expected` counts the edges activation is actually waiting for: assigned,
+-- active, and recently seen. A `validated` short of it is a renewal in progress
+-- or an edge that has gone quiet.
+create function naru_admin_certificates()
+returns table (
+  host text, status text, not_after bigint, error text, retry_at bigint,
+  certificate_generation bigint, validated integer, expected integer
+)
+language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
+begin
+  if not naru_is_admin() then
+    raise exception 'caller is not an administrator' using errcode = '42501';
+  end if;
+  return query
+  select d.host, o.status, o.not_after, o.error, o.retry_at, o.certificate_generation,
+         (select count(*) from cert_validations v where v.order_id = o.id)::int,
+         (select count(*) from site_edges se join edges e on e.id = se.edge_id
+           where se.site_id = d.site_id and e.active
+             and e.last_seen_at > now() - naru_edge_liveness_window())::int
+  from domains d
+  left join lateral (
+    select ao.id, ao.status, ao.not_after, ao.error, ao.retry_at, ao.certificate_generation
+    from acme_orders ao where ao.host = d.host
+    order by ao.certificate_generation desc limit 1
+  ) o on true
+  order by d.host;
 end $$;
 
 -- ---------------------------------------------------------------------------
@@ -552,6 +615,7 @@ revoke all on all functions in schema public from anon, authenticated;
 grant execute on function
   naru_edge_routes(),
   naru_edge_enroll(text, text),
+  naru_edge_heartbeat(),
   naru_edge_public_keys(),
   naru_edge_public_keys_for_host(text),
   naru_edge_acme_hosts(),
@@ -563,9 +627,9 @@ grant execute on function
   naru_edge_load_order(text, text),
   naru_edge_update_order(text, text, text, jsonb, text, bigint, text, integer, bigint),
   naru_edge_upsert_challenge(text, text, text, text, text, text, bigint),
-  naru_edge_active_challenge(text, text),
-  naru_edge_active_tls_alpn_challenges(),
+  naru_edge_active_challenges(),
   naru_edge_record_cert_validated(text, text),
   naru_edge_cert_validations(text),
-  naru_is_admin()
+  naru_is_admin(),
+  naru_admin_certificates()
 to authenticated;

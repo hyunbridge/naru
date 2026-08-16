@@ -296,6 +296,16 @@ pub fn tls_alpn_certificate(host: &str, digest_b64: &str) -> Result<(String, Str
     let digest = URL_SAFE_NO_PAD
         .decode(digest_b64)
         .context("challenge digest is not base64url")?;
+    // RFC 8737 carries a SHA-256 digest, and rcgen asserts rather than errors on
+    // any other length. These values come back from the control plane, so a
+    // malformed row would panic the loop that reads them — on every edge, every
+    // tick — instead of being one answer skipped with a warning.
+    if digest.len() != 32 {
+        return Err(anyhow!(
+            "challenge digest is {} bytes, not a 32-byte SHA-256",
+            digest.len()
+        ));
+    }
     let key = rcgen::KeyPair::generate().context("generate a challenge key")?;
     let mut params =
         rcgen::CertificateParams::new(vec![host.to_string()]).context("challenge certificate")?;
@@ -356,5 +366,9 @@ mod tests {
     #[test]
     fn a_bad_digest_is_refused_rather_than_signed() {
         assert!(tls_alpn_certificate("example.com", "not base64!").is_err());
+        // Well-formed base64url of the wrong length reaches an assertion inside
+        // rcgen, so the length is checked before it gets there.
+        let short = URL_SAFE_NO_PAD.encode([1u8; 12]);
+        assert!(tls_alpn_certificate("example.com", &short).is_err());
     }
 }

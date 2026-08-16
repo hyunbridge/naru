@@ -47,6 +47,18 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
 ] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+
+# HTTP/3. quinn owns the QUIC connection so the same rustls resolver selects
+# certificates for it; h3 is the framing on top. Both take aws-lc-rs, so the
+# third transport does not reintroduce a second crypto implementation.
+quinn = { version = "0.11", default-features = false, features = [
+    "rustls-aws-lc-rs",
+    "runtime-tokio",
+    "bloom",
+    "log",
+] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 rustls-pemfile = "2"
 
 # `-no-provider`: reqwest would otherwise pull rustls in with ring, putting a
@@ -96,5 +108,40 @@ instant-acme = { version = "0.8", default-features = false, features = ["hyper-r
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [profile.release]
-lto = "thin"
+# Measured on the aarch64 edge against the request path, 4t/100c, three runs per
+# profile. Same binary run three times spreads 3.3%, so anything under that is
+# noise and was treated as such.
+#
+#   opt3 thin cu1 (was)        12.79 MB   33,802 req/s
+#   opt3 fat  cu1              11.31 MB   33,277
+#   + strip = "symbols"         9.13 MB   32,497
+#   + overflow-checks           9.26 MB   33,615     <- this profile
+#   opt-level = "s"             6.57 MB   32,099
+#   opt-level = "z"             6.05 MB   24,808
+#
+# 28% smaller than before at the same throughput. opt-level = "s" halves the
+# binary for about 5% — worth taking if image size ever matters more than it
+# does now. "z" is a cliff, not a trade.
+opt-level = 3
+lto = "fat"
 codegen-units = 1
+# Only `symbols` shrinks anything: release already builds without debug info, so
+# `strip = "debuginfo"` measured byte-identical to no strip at all. The cost is
+# named frames in a panic backtrace, recoverable by rebuilding this profile
+# without this line and symbolising offline.
+strip = "symbols"
+debug = false
+incremental = false
+# Free, measured: 33,615 against 33,342 for the same build without it, inside
+# the noise floor. The bounds this edge enforces on untrusted input are
+# arithmetic — bytes received against a ceiling — and a wrap there does not fail
+# the check, it passes it.
+overflow-checks = true
+
+# `panic = "abort"` is deliberately absent. It measured best on both axes,
+# 8.08 MB and 35,294 req/s, and it is still the wrong trade here: it turns any
+# reachable panic into a process kill, and every byte this edge parses is
+# attacker-controlled. A panic that costs one connection under unwinding costs
+# every tenant on the node under abort, at whatever rate the attacker repeats
+# it. This repository found a reachable panic — a 12-byte digest reaching an
+# assertion inside rcgen — in the same week.
