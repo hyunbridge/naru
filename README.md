@@ -203,6 +203,7 @@ explicit opt-out.
 | `NARU_HTTP_ADDR` | `0.0.0.0:8080` | plaintext listener; empty disables |
 | `NARU_HTTPS_ADDR` | — | TLS listener; required in production |
 | `NARU_MGMT_ADDR` | `127.0.0.1:9090` | private; never expose |
+| `NARU_WORKDIR` | `./data` | holds the identity key and the auth session |
 | `NARU_H3` | `false` | answer HTTP/3 on `NARU_HTTPS_ADDR` over UDP |
 | `NARU_SUPABASE_URL` | — | must be `https://` in production |
 | `NARU_SUPABASE_PUBLISHABLE_KEY` | — | |
@@ -278,6 +279,60 @@ means rotating: delete that host's row in `acme_orders` — SQL, since the ACME
 tables are not reachable over the API — and the next leader pass issues a fresh
 key sealed to the edges that remain. The old certificate keeps serving until
 the new one activates.
+
+## Container
+
+```bash
+docker build -t naru .
+docker run --rm --env-file naru.env \
+  -p 80:8080 -p 443:8443 -p 443:8443/udp \
+  -v naru-data:/data \
+  --cap-drop ALL --read-only \
+  naru
+```
+
+Debian 13 builds it and a distroless Debian 13 runs it, which is the same suite
+on both sides: aws-lc-sys is C against glibc, so a runtime older than the
+builder is the way this quietly breaks. The binary needs three libraries — libc,
+libm, and the libgcc_s the release profile wants because it unwinds on panic
+rather than aborting — so the base is `base-nossl` with libgcc_s copied in
+rather than `cc`, which supplies it alongside OpenSSL 3, libstdc++, libgomp,
+zlib and zstd that nothing here links. That is 50.2 MB against 67.4 MB on disk,
+and 10.6 against 15.5 compressed. What is not in the image is the point: no
+shell, no package manager, no OpenSSL.
+
+What `ldd` does not say is what an image like this actually breaks on. Two
+things here are reached at runtime and named nowhere in the binary: `getaddrinfo`
+resolves every upstream and glibc answers it by dlopening libnss_files and
+libnss_dns, and the ACME client verifies the CA against the *system* trust store
+rather than the anchors compiled into the binary — the proxy and the control
+plane use those, instant-acme does not. Both were tested by running against a
+real CA from inside the image.
+
+`static` was measured too, since it also ships the trust store and
+`nsswitch.conf`: what it lacks is glibc, and that image plus six copied files
+does run — 31.8 MB on disk against 50.2, but 9.23 MB against 10.6 compressed,
+which is the number that gets pulled. The remainder is gconv modules that never
+execute. It is not worth owning a per-architecture interpreter path for, and a
+hand-copied libc has no entry under `/var/lib/dpkg/status.d`, so a scanner that
+would have reported a glibc CVE stops seeing glibc at all.
+
+The listeners default to 8080 and 8443 so the container needs no capability at
+all. Granting NET_BIND_SERVICE to a process that terminates TLS for other
+people's traffic buys nothing that publishing a port does not. `--read-only`
+holds because `NARU_WORKDIR` is the only path written, and it is the volume.
+
+That volume is what makes the container the same edge across a restart: it
+holds the identity key and the auth session. Losing it is not an outage — the
+edge enrols a fresh identity and the leader re-seals or re-issues for it, which
+is the rebuilt-edge path above — but it costs a re-seal interval each time, so
+it is a volume rather than a `tmpfs`.
+
+`/livez` and `/readyz` are on `NARU_MGMT_ADDR`, which stays on loopback and is
+therefore unreachable from outside the container. An orchestrator that probes
+over the network needs it moved to `0.0.0.0:9090`, and that port left
+unpublished. There is no `HEALTHCHECK` in the image: running one would mean
+adding a shell or a copy of curl, which is a larger surface than the check.
 
 ## Not here yet
 

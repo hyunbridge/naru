@@ -1,0 +1,7 @@
+# Allow-list: the build needs four things, and `target/` alone is gigabytes of
+# context that would otherwise be uploaded to build a binary that ignores it.
+*
+!src
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
