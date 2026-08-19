@@ -64,8 +64,16 @@ create index upstreams_site_idx on upstreams(site_id, priority);
 
 create table edges (
   id text primary key,
-  -- X25519 identity public key. All-zero until the edge enrolls its own.
-  public_key bytea not null check (octet_length(public_key) = 32),
+  -- X25519 identity public key, all-zero until the edge enrolls its own.
+  --
+  -- The default is what lets the console create an edge without holding INSERT
+  -- on this column, and it holds none. An operator who could write a key here
+  -- could name a key they hold as a sealing recipient and have the issuance
+  -- leader hand them every private key it re-seals; `naru_edge_enroll`, which
+  -- an edge may call only for itself, is the sole way a real key arrives.
+  public_key bytea not null
+    default '\x0000000000000000000000000000000000000000000000000000000000000000'::bytea
+    check (octet_length(public_key) = 32),
   auth_user_id uuid unique references auth.users(id) on delete restrict,
   active boolean not null default true,
   -- Liveness, which `active` is not. `active` is an operator's statement that
@@ -90,6 +98,50 @@ create table admin_users (
   user_id uuid primary key references auth.users(id) on delete cascade,
   created_at timestamptz not null default now()
 );
+
+-- People and workers authenticate the same way, so the only thing keeping them
+-- apart is that no account is both. Without this an administrator can bind an
+-- edge row to their own user, enroll a key they hold, and read what the leader
+-- re-seals to it — every certificate key in the fleet, from a browser login.
+-- Signup is off and creating an auth user needs the dashboard, so refusing the
+-- overlap is what closes it.
+create function naru_identities_are_disjoint() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  if tg_table_name = 'edges' then
+    if new.auth_user_id is not null
+       and exists (select 1 from admin_users a where a.user_id = new.auth_user_id) then
+      raise exception 'an administrator may not also be an edge' using errcode = '42501';
+    end if;
+  elsif exists (select 1 from edges e where e.auth_user_id = new.user_id) then
+    raise exception 'an edge may not also be an administrator' using errcode = '42501';
+  end if;
+  return new;
+end $$;
+
+create trigger edges_are_not_admins before insert on edges
+  for each row execute function naru_identities_are_disjoint();
+-- Every heartbeat is an update. Only the ones that write a binding need asking.
+create trigger edges_are_not_admins_on_binding before update on edges
+  for each row when (new.auth_user_id is distinct from old.auth_user_id)
+  execute function naru_identities_are_disjoint();
+create trigger admins_are_not_edges before insert or update on admin_users
+  for each row execute function naru_identities_are_disjoint();
+
+-- Retiring an edge is deleting its row, which is visible. Quietly repointing a
+-- live edge at another user is the same escalation as above wearing a different
+-- hat, and it also hands the new owner whatever was already sealed to that id.
+create function naru_edge_binding_is_immutable() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+begin
+  if old.auth_user_id is not null and new.auth_user_id is distinct from old.auth_user_id then
+    raise exception 'an edge''s auth binding cannot be changed' using errcode = '42501';
+  end if;
+  return new;
+end $$;
+
+create trigger edges_binding_immutable before update on edges
+  for each row execute function naru_edge_binding_is_immutable();
 
 -- ---------------------------------------------------------------------------
 -- Coordination
@@ -187,10 +239,64 @@ begin
   return edge;
 end $$;
 
+-- Whether this edge currently leads issuance. `naru_require_issuance_lease`
+-- answers the same question by raising, which is right for a write and wrong
+-- for a read that must widen rather than fail.
+create function naru_edge_leads_issuance(p_edge text) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select exists (
+    select 1 from public.leases
+    where resource = 'acme' and holder = p_edge
+      and expires_at > extract(epoch from now())
+  )
+$$;
+
 create function naru_is_admin() returns boolean
 language sql stable security definer set search_path = public, auth, pg_temp as $$
   select exists (select 1 from public.admin_users where user_id = auth.uid())
 $$;
+
+-- ---------------------------------------------------------------------------
+-- Two audiences, two database roles
+-- ---------------------------------------------------------------------------
+
+-- People and workers authenticate through the same GoTrue, and until here they
+-- also arrived as the same database role, so what kept them apart was a check
+-- inside each function. Those checks are still there and still authoritative;
+-- this decides what a session can reach at all, so a function added later
+-- without one is not immediately reachable by everybody.
+--
+-- Roles are cluster-wide while `db reset` drops only the database, so creating
+-- this unconditionally makes the second reset fail.
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'naru_edge') then
+    create role naru_edge nologin noinherit;
+  end if;
+end $$;
+grant naru_edge to authenticator;
+grant usage on schema public to naru_edge;
+
+-- Stamped onto the access token at issue and at every refresh. PostgREST reads
+-- `role` and switches to it, so this is the whole of the separation.
+--
+-- Deliberately not also stamping the edge id: `naru_current_edge` reads it from
+-- the table on every call, which is what makes `edges.active = false` a kill
+-- switch that bites now rather than at the next refresh. A claim would be a
+-- second copy of that fact with an hour of lag.
+create function custom_access_token_hook(event jsonb) returns jsonb
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare is_edge boolean;
+begin
+  select exists (
+    select 1 from edges
+    where auth_user_id = (event->>'user_id')::uuid and active
+  ) into is_edge;
+  if not is_edge then
+    return event;
+  end if;
+  return jsonb_set(event, '{claims,role}', to_jsonb('naru_edge'::text));
+end $$;
 
 -- ---------------------------------------------------------------------------
 -- Routing
@@ -245,7 +351,7 @@ end $$;
 -- busy edge dead. Waiting too long costs only a later activation, against the
 -- thirty days of slack the renewal window leaves.
 create function naru_edge_liveness_window() returns interval
-language sql immutable as $$ select interval '5 minutes' $$;
+language sql immutable set search_path = pg_temp as $$ select interval '5 minutes' $$;
 
 create function naru_edge_heartbeat() returns void
 language plpgsql security definer set search_path = public, auth, pg_temp as $$
@@ -288,15 +394,45 @@ begin
   order by e.id;
 end $$;
 
--- Every host with a domain and at least one serving edge. Deliberately not
--- filtered by the calling edge: the issuance leader covers the whole fleet.
-create function naru_edge_acme_hosts() returns setof text
+-- Who a *certificate* key is sealed to: the edges assigned to the host and
+-- active, without the liveness filter.
+--
+-- This is the third set, and all three differ on purpose. `public_keys` is the
+-- whole fleet, which is right for the ACME account key because every edge needs
+-- it to lead issuance. `public_keys_for_host` adds liveness, which is right for
+-- activation because a node that is not running cannot serve what it is being
+-- waited on to agree about. Neither is right here: sealing a tenant's key to
+-- edges that do not serve that tenant means one compromised edge holds every
+-- tenant's key, and applying liveness would drop a briefly quiet edge from the
+-- recipient list, which cannot be undone — re-sealing requires already being
+-- able to decrypt.
+create function naru_edge_cert_recipients(p_host text)
+returns table (edge_id text, public_key text)
 language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
 begin
   perform naru_require_edge();
   return query
+  select distinct e.id, encode(e.public_key, 'base64')
+  from edges e
+  join site_edges se on se.edge_id = e.id
+  join domains d on d.site_id = se.site_id
+  where e.active and d.host = p_host
+  order by e.id;
+end $$;
+
+-- Every host this caller has business with: the ones it serves, or all of them
+-- while it leads issuance, because the leader orders for the whole fleet. An
+-- edge that is not leading has no use for another tenant's host list.
+create function naru_edge_acme_hosts() returns setof text
+language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
+declare edge text; leads boolean;
+begin
+  edge := naru_require_edge();
+  leads := naru_edge_leads_issuance(edge);
+  return query
   select distinct d.host from domains d
   join site_edges se on se.site_id = d.site_id
+  where leads or se.edge_id = edge
   order by d.host;
 end $$;
 
@@ -430,11 +566,22 @@ begin
 end $$;
 
 -- The newest order for a host: what a resumption or a renewal picks up.
+--
+-- Scoped the same way as the host list, and for the same reason: the row
+-- carries the sealed certificate key. An edge cannot open a copy that is not
+-- addressed to it, but there is no reason to hand it the ciphertext either.
 create function naru_edge_load_order(p_directory text, p_host text) returns jsonb
 language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
-declare result jsonb;
+declare result jsonb; edge text;
 begin
-  perform naru_require_edge();
+  edge := naru_require_edge();
+  if not naru_edge_leads_issuance(edge) and not exists (
+    select 1 from site_edges se
+    join domains d on d.site_id = se.site_id
+    where se.edge_id = edge and d.host = p_host
+  ) then
+    raise exception 'this edge does not serve %', p_host using errcode = '42501';
+  end if;
   select jsonb_build_object(
     'order_id', o.id::text, 'directory', o.directory, 'host', o.host,
     'order_url', o.order_url, 'status', o.status, 'encrypted_keys', o.encrypted_keys,
@@ -594,30 +741,51 @@ alter table acme_orders       enable row level security;
 alter table acme_challenges   enable row level security;
 alter table cert_validations  enable row level security;
 
-create policy admin_all on sites      for all using (naru_is_admin()) with check (naru_is_admin());
-create policy admin_all on domains    for all using (naru_is_admin()) with check (naru_is_admin());
-create policy admin_all on upstreams  for all using (naru_is_admin()) with check (naru_is_admin());
-create policy admin_all on edges      for all using (naru_is_admin()) with check (naru_is_admin());
-create policy admin_all on site_edges for all using (naru_is_admin()) with check (naru_is_admin());
-create policy admin_read on admin_users for select using (naru_is_admin());
+create policy admin_all on sites      for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
+create policy admin_all on domains    for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
+create policy admin_all on upstreams  for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
+create policy admin_all on edges      for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
+create policy admin_all on site_edges for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
+create policy admin_read on admin_users for select to authenticated using (naru_is_admin());
 
 -- Coordination and ACME tables have no policy at all: not even an administrator
 -- reads them through the API. Certificates are managed by the edges, and the
 -- less that is reachable over HTTP the better.
 
-revoke all on all tables in schema public from anon, authenticated;
-grant select, insert, update, delete on sites, domains, upstreams, edges, site_edges
-  to authenticated;
+-- `revoke ... from anon, authenticated` is not enough on its own. PostgreSQL
+-- grants EXECUTE on a new function to PUBLIC, and both roles inherit PUBLIC, so
+-- revoking their own grants leaves every function in this schema callable by an
+-- unauthenticated request. Supabase does the mirror image for tables: new tables
+-- in `public` are granted to both roles by default, which is why the blanket
+-- revoke below has to run after every table above it — and why anything added
+-- to this file belongs above this block, never below.
+revoke all on all tables in schema public from public, anon, authenticated, naru_edge;
+revoke all on all routines in schema public from public, anon, authenticated, naru_edge;
+alter default privileges for role postgres in schema public
+  revoke all on tables from anon, authenticated;
+alter default privileges for role postgres in schema public
+  revoke all on routines from public, anon, authenticated;
+
+-- An administrator manages the fleet, and that is all this reaches. `public_key`
+-- is absent from both column lists: an edge enrolls its own identity, and no
+-- console session may nominate a sealing recipient. `auth_user_id` can be set
+-- once, at creation, and the trigger above refuses to move it afterwards.
+grant select, insert, update, delete on sites, domains, upstreams to authenticated;
+grant select, insert, update, delete on site_edges to authenticated;
+grant select, delete on edges to authenticated;
+grant insert (id, auth_user_id) on edges to authenticated;
+grant update (active) on edges to authenticated;
 grant select on admin_users to authenticated;
 
--- Only these functions are callable, and each checks its own caller.
-revoke all on all functions in schema public from anon, authenticated;
+-- What a worker session may call. Nothing else in this schema is reachable from
+-- one, and the administrator's tables are not granted to it at all.
 grant execute on function
   naru_edge_routes(),
   naru_edge_enroll(text, text),
   naru_edge_heartbeat(),
   naru_edge_public_keys(),
   naru_edge_public_keys_for_host(text),
+  naru_edge_cert_recipients(text),
   naru_edge_acme_hosts(),
   naru_edge_acquire_lease(text, text, bigint, bigint),
   naru_edge_renew_lease(text, text, bigint, bigint, bigint),
@@ -629,7 +797,14 @@ grant execute on function
   naru_edge_upsert_challenge(text, text, text, text, text, text, bigint),
   naru_edge_active_challenges(),
   naru_edge_record_cert_validated(text, text),
-  naru_edge_cert_validations(text),
-  naru_is_admin(),
-  naru_admin_certificates()
-to authenticated;
+  naru_edge_cert_validations(text)
+to naru_edge;
+
+-- What a person's session may call. `naru_is_admin` is granted because the
+-- policies above evaluate it as the caller.
+grant execute on function naru_is_admin(), naru_admin_certificates() to authenticated;
+
+-- The hook runs inside GoTrue's own connection, and nowhere else should be able
+-- to ask a question about another user's identity.
+grant usage on schema public to supabase_auth_admin;
+grant execute on function custom_access_token_hook(jsonb) to supabase_auth_admin;

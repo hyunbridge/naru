@@ -112,6 +112,12 @@ fn render(health: &Health) -> String {
          # HELP naru_upstream_rejected_total Requests refused because an upstream was at its concurrency limit.\n\
          # TYPE naru_upstream_rejected_total counter\n\
          naru_upstream_rejected_total {}\n\
+         # HELP naru_panics_total Tasks that panicked. Each cost one connection, not the process.\n\
+         # TYPE naru_panics_total counter\n\
+         naru_panics_total {}\n\
+         # HELP naru_routes_rejected Rows in the last sync the routing table could not use.\n\
+         # TYPE naru_routes_rejected gauge\n\
+         naru_routes_rejected {}\n\
          # HELP naru_acme_issuance_failures_total Issuance attempts that ended in an error.\n\
          # TYPE naru_acme_issuance_failures_total counter\n\
          naru_acme_issuance_failures_total {}\n\
@@ -133,6 +139,8 @@ fn render(health: &Health) -> String {
         m.responses_4xx.load(Ordering::Relaxed),
         m.responses_5xx.load(Ordering::Relaxed),
         m.upstream_rejected.load(Ordering::Relaxed),
+        m.panics.load(Ordering::Relaxed),
+        m.routes_rejected.load(Ordering::Relaxed),
         m.acme_issuance_failures.load(Ordering::Relaxed),
         table.host_count(),
         table.route_count(),

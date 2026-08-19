@@ -52,14 +52,21 @@ the last table loaded keeps serving, and only *changes* stall.
 
 ## Certificates across an active-active fleet
 
-Every edge terminates TLS for every host, so every edge needs every private
-key — while the control plane coordinating them must never hold one in the
-clear. Four things follow from that:
+An edge terminates TLS for the hosts it is assigned, so each of those edges
+needs that host's private key — while the control plane coordinating them must
+never hold one in the clear, and an edge serving someone else must never be
+able to open it. Four things follow from that:
 
-**Keys are sealed per edge.** Each edge holds an X25519 identity whose private
-half never leaves the machine. Account and certificate keys are HPKE-sealed
-once per edge, so PostgreSQL stores only ciphertext that no single party can
-open. A compromised database yields no usable key.
+**Keys are sealed per recipient.** Each edge holds an X25519 identity whose
+private half never leaves the machine. Account and certificate keys are
+HPKE-sealed once per recipient, so PostgreSQL stores only ciphertext that no
+single party can open. A compromised database yields no usable key.
+
+Who the recipients are depends on the secret. The ACME account key goes to the
+whole fleet, because any edge may end up leading issuance. A certificate key
+goes only to the edges assigned to its host: sealing it fleet-wide would mean
+one compromised edge holds every tenant's key, which is a strictly larger
+blast radius than the routing table it can actually serve.
 
 **One edge issues.** A fenced lease elects an issuer. Without it, N edges would
 order N certificates for the same host and exhaust the CA's duplicate budget.
@@ -98,8 +105,13 @@ on: a node that is not running cannot serve the certificate it is being waited
 on to agree about, and waiting anyway stalls every renewal in the fleet behind
 one dead machine.
 
-The leader periodically re-seals secrets for the current edge set, which is how
-a rebuilt edge starts serving without anything being re-issued.
+The leader periodically re-seals secrets for the current recipient set, which
+is how a rebuilt edge starts serving without anything being re-issued. Where it
+cannot — a certificate key it holds no copy of, which is any host it does not
+serve itself — it re-issues instead. Nothing else would work: re-sealing needs
+a decryptable copy, and every edge holding one is already a recipient. The
+alternative was leaving a new edge unable to serve until that certificate
+happened to renew, with activation waiting on a vote that would never come.
 
 ## Layout
 
@@ -217,6 +229,55 @@ HTTP-01 is validated over port 80.
 
 `/readyz` reports ready only once a routing table has loaded, so an edge with
 nothing to serve stays out of the load-balancer rotation.
+
+## Adding and removing an edge
+
+An edge is a machine identity: a GoTrue account, a row in `edges`, and the
+sites it is assigned to. People and workers authenticate through the same
+GoTrue but never as the same account — the schema refuses an account that is
+both, because one that was could name a key it holds as a sealing recipient and
+read every certificate key the leader seals to it. Giving worker accounts their
+own email domain is a readable convention, not the boundary.
+
+**Adding one:**
+
+1. Create the auth user in the Supabase dashboard, or through the Admin API
+   with the secret key. Not from the console: sign-up is off, and an account
+   the console could mint is one it could then bind to itself.
+2. Create the row — console, Edges, an id and that user's uuid. The id is what
+   `NARU_EDGE_ID` must be; `naru_edge_enroll` refuses to enrol under any other
+   name. Do this *before* the machine first logs in: the database role is
+   decided when the token is issued, so a worker that authenticates before its
+   row exists gets a person's role and every call is refused until its token
+   refreshes.
+3. Assign it to sites, which is what gives it both a routing table and a place
+   in the recipient set for those hosts' keys.
+4. Set its environment and start it. It generates its own identity, publishes
+   the public half, and starts stamping a heartbeat. No key material is handed
+   to it, then or ever.
+5. Within one re-seal interval the leader either seals each assigned host's
+   certificate key to it or re-issues that certificate; activation then waits
+   for its vote too.
+
+**Removing one:**
+
+1. Clear `active` in the console. This bites on the edge's next call rather
+   than at its next token refresh — `naru_current_edge` reads the column every
+   time — and it drops the edge from both recipient sets and from the count
+   activation waits for. There is no token to revoke.
+2. Stop the process, and delete the session file and the identity key from the
+   machine.
+3. Delete the row, then the auth user, in that order: `edges.auth_user_id` is
+   `on delete restrict`, which is what stops an account disappearing out from
+   under a live edge. Deleting the row cascades its site assignments and votes.
+
+What that does not do is take back the certificate keys the edge already held.
+It had them in memory while it ran, and nothing in a control plane can reach
+into a machine that has left. Decommissioning a node you consider compromised
+means rotating: delete that host's row in `acme_orders` — SQL, since the ACME
+tables are not reachable over the API — and the next leader pass issues a fresh
+key sealed to the edges that remain. The old certificate keeps serving until
+the new one activates.
 
 ## Not here yet
 

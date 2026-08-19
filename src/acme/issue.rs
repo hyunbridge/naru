@@ -64,7 +64,7 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
     /// Seal freshly registered account credentials to every edge and persist.
     pub async fn persist_account(&self, credentials: &[u8]) -> Result<()> {
         let encrypted_keys =
-            secrets::seal_for_edges(self.store, secrets::KIND_ACCOUNT, credentials).await?;
+            secrets::seal_for_edges(self.store, None, secrets::KIND_ACCOUNT, credentials).await?;
         self.store
             .save_account(&AcmeAccount {
                 directory: self.directory.clone(),
@@ -173,9 +173,13 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
                 None => {
                     let (key_pem, _) = cert::generate_csr(&[host.to_string()])?;
                     let key_pem = Zeroizing::new(key_pem);
-                    record.encrypted_keys =
-                        secrets::seal_for_edges(self.store, secrets::KIND_CERT, key_pem.as_bytes())
-                            .await?;
+                    record.encrypted_keys = secrets::seal_for_edges(
+                        self.store,
+                        Some(host),
+                        secrets::KIND_CERT,
+                        key_pem.as_bytes(),
+                    )
+                    .await?;
                     record.status = "FINALIZING".to_string();
                     self.store.update_order(record).await?;
                     key_pem

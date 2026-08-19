@@ -1,12 +1,16 @@
 //! Certificate issuance, shared across an active-active edge fleet.
 //!
-//! Every edge terminates TLS for every host, so every edge needs every private
-//! key — while the control plane that coordinates them must never hold one in
-//! the clear. That shapes the whole subsystem:
+//! Every edge serving a host terminates TLS for it, so each of them needs that
+//! host's private key — while the control plane that coordinates them must
+//! never hold one in the clear, and an edge that serves someone else must never
+//! be able to open it. That shapes the whole subsystem:
 //!
 //! * [`identity`] — each edge's X25519 keypair. The private half never leaves.
-//! * [`hpke`] / [`secrets`] — keys are sealed once per edge, so the database
-//!   stores only ciphertext that no single party can open.
+//! * [`hpke`] / [`secrets`] — keys are sealed once per recipient, so the
+//!   database stores only ciphertext that no single party can open. Which
+//!   recipients depends on the secret: the ACME account key goes to the whole
+//!   fleet, because any edge may lead issuance, and a certificate key only to
+//!   the edges assigned to its host.
 //! * [`lease`] — a fenced lease elects one issuer, so N edges do not order N
 //!   certificates for the same host.
 //! * [`store`] — every remote transition is persisted before the next begins,

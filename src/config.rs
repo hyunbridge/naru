@@ -132,7 +132,7 @@ impl Config {
             },
             connection_limits: ConnectionLimits {
                 max_connections: env_u64("NARU_LIMIT_CONNECTIONS", 10_000)?,
-                max_h2_streams: env_u64("NARU_LIMIT_H2_STREAMS", 100)?.min(u32::MAX as u64) as u32,
+                max_streams: env_u64("NARU_LIMIT_STREAMS", 100)?.min(u32::MAX as u64) as u32,
                 header_read_timeout: Duration::from_secs(env_u64(
                     "NARU_HEADER_READ_TIMEOUT_SECS",
                     15,
@@ -163,7 +163,7 @@ impl Config {
             anyhow::bail!("sync and shutdown intervals must be greater than zero");
         }
         if self.connection_limits.max_connections == 0
-            || self.connection_limits.max_h2_streams == 0
+            || self.connection_limits.max_streams == 0
             || self.request_limits.max_headers == 0
             || self.max_body_bytes == 0
         {

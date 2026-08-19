@@ -57,6 +57,15 @@ pub struct EdgeKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipientCipher {
     pub edge_id: String,
+    /// Fingerprint of the public key this copy was sealed to.
+    ///
+    /// A rebuilt edge re-enrolls a different key under the same id, and nothing
+    /// in an HPKE ciphertext says which key opens it. Without this the leader
+    /// cannot tell a copy that is still openable from one that is not, and the
+    /// edge holding the stale copy has no way to ask for another: re-sealing
+    /// requires already being able to decrypt.
+    #[serde(default)]
+    pub key_id: String,
     #[serde(with = "base64_bytes")]
     pub ciphertext: Vec<u8>,
 }
@@ -146,7 +155,17 @@ pub trait AcmeStore: Send + Sync {
         self.edge_public_keys().await
     }
 
-    /// Every host the current issuance leader must cover.
+    /// Recipients for one host's *certificate* key: the edges assigned to it
+    /// and active, without the liveness filter.
+    ///
+    /// Neither of the sets above fits. Sealing a certificate key to the whole
+    /// fleet means one compromised edge holds every tenant's key; applying
+    /// liveness would drop a briefly quiet edge from a set it can never rejoin
+    /// without a re-issue.
+    async fn cert_recipients(&self, host: &str) -> Result<Vec<EdgeKey>>;
+
+    /// Every host this edge has business with — its own, or all of them while
+    /// it leads issuance.
     async fn acme_hosts(&self) -> Result<Vec<String>>;
 
     /// Acquire a lease, or `None` if another live holder has it.
@@ -238,6 +257,16 @@ impl AcmeStore for SupabaseStore {
             .client
             .rpc(
                 "naru_edge_public_keys_for_host",
+                &serde_json::json!({ "p_host": host }),
+            )
+            .await?)
+    }
+
+    async fn cert_recipients(&self, host: &str) -> Result<Vec<EdgeKey>> {
+        Ok(self
+            .client
+            .rpc(
+                "naru_edge_cert_recipients",
                 &serde_json::json!({ "p_host": host }),
             )
             .await?)
@@ -436,6 +465,13 @@ impl AcmeStore for SupabaseStore {
 /// — multi-edge coordination is the part most likely to be wrong, and it cannot
 /// be exercised against a live Supabase in a unit test.
 ///
+/// Site assignment is not modelled either: `cert_recipients` answers with every
+/// enrolled edge. Which edges serve which site is a join the control plane owns
+/// and this side never computes, so a model of it would only restate the SQL.
+/// What is worth testing here is what the edge does with the answer — that a
+/// recipient without an openable copy forces a re-issue — and that takes a
+/// recipient list, not a site table.
+///
 /// One thing it deliberately does not model: the control plane refuses every
 /// ACME write from an edge that does not hold a live issuance lease. That guard
 /// has no counterpart on this side to get wrong — no parameter, no call order —
@@ -491,6 +527,10 @@ impl AcmeStore for InMemoryStore {
     }
 
     async fn edge_public_keys(&self) -> Result<Vec<EdgeKey>> {
+        Ok(self.inner.lock().unwrap().edges.clone())
+    }
+
+    async fn cert_recipients(&self, _host: &str) -> Result<Vec<EdgeKey>> {
         Ok(self.inner.lock().unwrap().edges.clone())
     }
 

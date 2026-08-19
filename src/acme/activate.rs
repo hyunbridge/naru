@@ -84,6 +84,18 @@ impl Activator {
         order: &AcmeOrder,
         now: u64,
     ) -> Result<bool> {
+        // The leader's host list covers the whole fleet, while a certificate
+        // key is sealed only to the edges that serve its host. An order with no
+        // copy addressed to this edge is another tenant's, not a failure.
+        if !order
+            .encrypted_keys
+            .iter()
+            .any(|cipher| cipher.edge_id == identity.edge_id)
+        {
+            return Ok(false);
+        }
+        // Addressed to this edge and still unopenable means the key it enrolled
+        // has changed since. The leader re-issues for that; nothing here can.
         let key = secrets::open_for_self(identity, secrets::KIND_CERT, &order.encrypted_keys)
             .ok_or_else(|| anyhow!("no decryptable certificate key for {}", order.host))?;
         let key_pem = Zeroizing::new(String::from_utf8(key).context("certificate key not utf8")?);
@@ -176,9 +188,17 @@ mod tests {
             status: "VALID".into(),
             encrypted_keys: sealed
                 .into_iter()
-                .map(|(edge_id, ciphertext)| RecipientCipher {
-                    edge_id,
-                    ciphertext,
+                .map(|(edge_id, ciphertext)| {
+                    let key_id = recipients
+                        .iter()
+                        .find(|(id, _)| *id == edge_id)
+                        .map(|(_, key)| secrets::key_id(key))
+                        .unwrap_or_default();
+                    RecipientCipher {
+                        edge_id,
+                        key_id,
+                        ciphertext,
+                    }
                 })
                 .collect(),
             certificate: Some(cert.pem()),

@@ -25,7 +25,7 @@ const DNS_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
-    #[error("invalid upstream URL")]
+    #[error("upstream URL is not an absolute https URL")]
     BadUrl,
     #[error("upstream resolves only to prohibited addresses")]
     ProhibitedAddress,
@@ -35,6 +35,12 @@ pub enum ProxyError {
     ResponseHeadersTooLarge,
     #[error("upstream timed out")]
     Timeout,
+    #[error("could not connect to upstream: {0}")]
+    Connect(String),
+    #[error("request body failed mid-stream: {0}")]
+    RequestBody(String),
+    #[error("upstream response was unreadable: {0}")]
+    Response(String),
     #[error("upstream request failed: {0}")]
     Upstream(String),
 }
@@ -47,6 +53,58 @@ impl ProxyError {
             _ => 502,
         }
     }
+
+    /// A stable token for logs. Most of these are 502 to the client on purpose
+    /// — an origin's problems are not the client's business — but an operator
+    /// reading the log needs to tell a blocked address from a refused
+    /// connection from an origin that answered with garbage, and the status
+    /// alone cannot. Kept greppable: do not reword these to match the
+    /// `Display` text, which is prose and may change.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ProxyError::BadUrl => "bad_url",
+            ProxyError::ProhibitedAddress => "prohibited_address",
+            ProxyError::BodyTooLarge => "body_too_large",
+            ProxyError::ResponseHeadersTooLarge => "response_headers_too_large",
+            ProxyError::Timeout => "timeout",
+            ProxyError::Connect(_) => "connect",
+            ProxyError::RequestBody(_) => "request_body",
+            ProxyError::Response(_) => "response",
+            ProxyError::Upstream(_) => "upstream",
+        }
+    }
+}
+
+/// Sort one `reqwest` failure into the variant an operator can act on.
+///
+/// The resolver refuses a private address by returning `PermissionDenied`,
+/// which reaches here wrapped as an ordinary connect failure. Recovering it is
+/// worth the chain walk: "someone pointed an upstream at 169.254.169.254" and
+/// "the origin is down" are the same 502 and want opposite responses.
+fn classify(error: &reqwest::Error) -> ProxyError {
+    if error.is_timeout() {
+        ProxyError::Timeout
+    } else if error.is_connect() {
+        if refused_by_resolver(error) {
+            ProxyError::ProhibitedAddress
+        } else {
+            ProxyError::Connect(error.to_string())
+        }
+    } else if error.is_body() {
+        ProxyError::RequestBody(error.to_string())
+    } else if error.is_decode() {
+        ProxyError::Response(error.to_string())
+    } else {
+        ProxyError::Upstream(error.to_string())
+    }
+}
+
+fn refused_by_resolver(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    })
 }
 
 /// A resolver that only ever hands the connector public addresses.
@@ -116,6 +174,14 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
 }
 
 pub fn client() -> reqwest::Client {
+    // reqwest takes rustls without a provider of its own, so it reads the
+    // process default — and panics with "No provider set" if there is none.
+    // `main` installs one, but depending on that is depending on call order:
+    // under `cargo test` there is no `main`, and whether this worked came down
+    // to which test happened to run first. Already installed is the common
+    // case and the error for it is the one thing being discarded here.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     reqwest::Client::builder()
         .no_proxy()
         // A redirect to a private address would walk straight around the
@@ -225,10 +291,8 @@ where
         .map_err(|error| {
             if oversized.load(Ordering::SeqCst) {
                 ProxyError::BodyTooLarge
-            } else if error.is_timeout() {
-                ProxyError::Timeout
             } else {
-                ProxyError::Upstream(error.to_string())
+                classify(&error)
             }
         })?;
 
@@ -526,6 +590,33 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn recovers_the_resolver_refusal_from_a_wrapped_connect_error() {
+        #[derive(Debug)]
+        struct Wrapped(Box<dyn std::error::Error + Send + Sync>);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "connect")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+
+        let refused = Wrapped(Box::new(Wrapped(Box::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "upstream resolves only to prohibited addresses",
+        )))));
+        assert!(refused_by_resolver(&refused));
+
+        let down = Wrapped(Box::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        )));
+        assert!(!refused_by_resolver(&down));
     }
 
     #[test]

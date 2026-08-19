@@ -138,7 +138,11 @@ async fn main() -> anyhow::Result<()> {
     // Route synchronization. Readiness means "there is a routing table", so an
     // edge with nothing to serve stays out of the balancer's rotation.
     if let Some(client) = &client {
-        let control = Arc::new(Control::new(client.clone(), Arc::clone(&routes)));
+        let control = Arc::new(Control::new(
+            client.clone(),
+            Arc::clone(&routes),
+            Arc::clone(&engine.metrics),
+        ));
         match control.sync().await {
             Ok(count) => {
                 ready.store(true, Ordering::SeqCst);
@@ -164,6 +168,8 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+
+    install_panic_hook(Arc::clone(&engine.metrics));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut listeners = Vec::new();
@@ -214,24 +220,32 @@ async fn main() -> anyhow::Result<()> {
             cfg.connection_limits,
             shutdown_rx.clone(),
         )));
-    }
 
-    if cfg.h3 && !cfg.https_addr.is_empty() {
-        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(certs::quic_server_config(
-            Arc::clone(&resolver),
-        ))
-        .map_err(|error| anyhow::anyhow!("quic tls configuration: {error}"))?;
-        let endpoint = quinn::Endpoint::server(
-            quinn::ServerConfig::with_crypto(Arc::new(crypto)),
-            cfg.https_addr.parse()?,
-        )?;
-        info!(addr = %cfg.https_addr, "quic listener (h3, udp)");
-        listeners.push(tokio::spawn(listen::serve_h3(
-            Arc::clone(&engine),
-            endpoint,
-            cfg.connection_limits,
-            shutdown_rx.clone(),
-        )));
+        // Nested, and on the address the TCP listener resolved to rather than
+        // the configured string: `NARU_HTTPS_ADDR` may name a host, which binds
+        // over TCP and does not parse as a `SocketAddr`. HTTP/3 announced on a
+        // port nothing answers on is worse than no HTTP/3.
+        if cfg.h3 {
+            let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(
+                certs::quic_server_config(Arc::clone(&resolver)),
+            )
+            .map_err(|error| anyhow::anyhow!("quic tls configuration: {error}"))?;
+            // Concurrent requests per connection is an operator's setting, not
+            // quinn's default: without this the TLS listener honours it and the
+            // QUIC one quietly does not.
+            let mut transport = quinn::TransportConfig::default();
+            transport.max_concurrent_bidi_streams(cfg.connection_limits.max_streams.into());
+            let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+            server.transport_config(Arc::new(transport));
+            let endpoint = quinn::Endpoint::server(server, addr)?;
+            info!(addr = %addr, "quic listener (h3, udp)");
+            listeners.push(tokio::spawn(listen::serve_h3(
+                Arc::clone(&engine),
+                endpoint,
+                cfg.connection_limits,
+                shutdown_rx.clone(),
+            )));
+        }
     }
 
     if let (Some(store), Some(directory)) = (acme_store, cfg.acme_directory_url.clone()) {
@@ -280,6 +294,28 @@ async fn main() -> anyhow::Result<()> {
     }
     info!("shutdown complete");
     Ok(())
+}
+
+/// Send panics to the same place as every other log line, and count them.
+///
+/// A panicking task takes its connection down and nothing else — that
+/// containment is why `panic = "abort"` was refused. But the default hook
+/// writes unstructured text to stderr while everything else here is JSON on the
+/// tracing subscriber, so a panic was the one failure that did not appear in
+/// the log an operator actually reads, and no counter noticed it either.
+///
+/// The previous hook still runs, because it is what honours `RUST_BACKTRACE`.
+fn install_panic_hook(metrics: Arc<serve::Metrics>) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        metrics.panics.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(
+            panic = %info,
+            thread = std::thread::current().name().unwrap_or("unnamed"),
+            "a task panicked; whatever it was serving is lost"
+        );
+        previous(info);
+    }));
 }
 
 /// Wait for the signal an orchestrator actually sends.

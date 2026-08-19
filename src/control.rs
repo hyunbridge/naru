@@ -71,11 +71,20 @@ pub enum SyncError {
 pub struct Control {
     client: crate::supabase::Client,
     routes: Arc<RouteStore>,
+    metrics: Arc<crate::serve::Metrics>,
 }
 
 impl Control {
-    pub fn new(client: crate::supabase::Client, routes: Arc<RouteStore>) -> Control {
-        Control { client, routes }
+    pub fn new(
+        client: crate::supabase::Client,
+        routes: Arc<RouteStore>,
+        metrics: Arc<crate::serve::Metrics>,
+    ) -> Control {
+        Control {
+            client,
+            routes,
+            metrics,
+        }
     }
 
     /// Fetch, compile, and install the routing table. Returns the number of
@@ -85,9 +94,24 @@ impl Control {
             .client
             .rpc("naru_edge_routes", &serde_json::json!({}))
             .await?;
-        let (rows, _) = parse_rows(rows);
-        let table = compile(rows, &self.routes.current());
+        let (rows, malformed) = parse_rows(rows);
+        let (table, rejected) = compile(rows, &self.routes.current());
+        let rejected = malformed + rejected;
         let count = table.route_count();
+        // A skipped row is a route a tenant believes is live. The per-row
+        // warnings above say which and why; this is the number to alert on,
+        // because nobody reads a log to discover a problem they do not know
+        // they have.
+        self.metrics
+            .routes_rejected
+            .store(rejected as u64, std::sync::atomic::Ordering::Relaxed);
+        if rejected > 0 {
+            warn!(
+                rejected,
+                installed = count,
+                "rows skipped from the routing table"
+            );
+        }
         self.routes.swap(Arc::new(table));
         Ok(count)
     }
@@ -117,16 +141,18 @@ fn parse_rows(rows: Vec<serde_json::Value>) -> (Vec<RouteRow>, usize) {
 /// in-flight accounting — intact across a reload. Rebuilding it would hand out
 /// a fresh full budget while the old requests are still running, which is
 /// exactly when the limit matters most.
-fn compile(rows: Vec<RouteRow>, previous: &RouteTable) -> RouteTable {
+fn compile(rows: Vec<RouteRow>, previous: &RouteTable) -> (RouteTable, usize) {
     let existing = previous.upstreams();
     let mut interned: HashMap<String, Arc<Upstream>> = HashMap::new();
     let mut by_host: HashMap<String, HostEntry> = HashMap::new();
+    let mut rejected = 0usize;
 
     for row in rows {
         let host = match crate::canonical::canonicalize_host_name(&row.host) {
             Ok(host) => host,
             Err(_) => {
                 warn!(host = %row.host, "control plane sent an invalid host; skipping route");
+                rejected += 1;
                 continue;
             }
         };
@@ -134,6 +160,7 @@ fn compile(rows: Vec<RouteRow>, previous: &RouteTable) -> RouteTable {
             Ok(matcher) => matcher,
             Err(_) => {
                 warn!(pattern = %row.pattern, %host, "invalid route pattern; skipping route");
+                rejected += 1;
                 continue;
             }
         };
@@ -141,6 +168,7 @@ fn compile(rows: Vec<RouteRow>, previous: &RouteTable) -> RouteTable {
             Some(url) => url,
             None => {
                 warn!(upstream = %row.upstream, %host, "invalid upstream; skipping route");
+                rejected += 1;
                 continue;
             }
         };
@@ -184,7 +212,7 @@ fn compile(rows: Vec<RouteRow>, previous: &RouteTable) -> RouteTable {
         });
     }
 
-    RouteTable::new(by_host)
+    (RouteTable::new(by_host), rejected)
 }
 
 /// Validate a site's response headers, dropping any the edge will not set.
@@ -301,7 +329,7 @@ mod tests {
 
     #[test]
     fn compiles_and_preserves_order() {
-        let table = compile(
+        let table = table_of(
             vec![
                 row("Example.COM", "/api/*", "https://api.example"),
                 row("example.com", "/*", "https://origin.example"),
@@ -329,9 +357,12 @@ mod tests {
         );
     }
 
+    /// The count is what an operator alerts on: a skipped row is a route a
+    /// tenant believes is live, and the per-row warning is only useful to
+    /// someone already looking.
     #[test]
     fn skips_bad_rows_without_dropping_good_ones() {
-        let table = compile(
+        let (table, rejected) = compile(
             vec![
                 row("bad host", "/*", "https://a.example"),
                 row("b.example", "/a//b", "https://a.example"),
@@ -343,6 +374,7 @@ mod tests {
         );
         assert_eq!(table.host_count(), 1);
         assert!(table.knows_host("ok.example"));
+        assert_eq!(rejected, 4, "every skipped row is counted, not just logged");
     }
 
     #[test]
@@ -364,14 +396,14 @@ mod tests {
 
         let (rows, rejected) = parse_rows(vec![bad, good]);
         assert_eq!(rejected, 1);
-        let table = compile(rows, &RouteTable::default());
+        let table = table_of(rows, &RouteTable::default());
         assert!(table.knows_host("good.example"));
         assert!(!table.knows_host("bad.example"));
     }
 
     #[test]
     fn unchanged_upstreams_keep_their_concurrency_accounting() {
-        let first = compile(
+        let first = table_of(
             vec![row("a.example", "/*", "https://origin.example")],
             &RouteTable::default(),
         );
@@ -379,7 +411,7 @@ mod tests {
         let permit = upstream.try_acquire().expect("a permit is available");
         let taken = upstream.available();
 
-        let second = compile(
+        let second = table_of(
             vec![row("a.example", "/*", "https://origin.example")],
             &first,
         );
@@ -397,6 +429,10 @@ mod tests {
         assert_eq!(after.available(), taken + 1);
     }
 
+    fn table_of(rows: Vec<RouteRow>, previous: &RouteTable) -> RouteTable {
+        compile(rows, previous).0
+    }
+
     fn with_headers(pairs: &[(&str, &str)]) -> RouteRow {
         let mut carrying = row("a.example", "/*", "https://a.example");
         carrying.response_headers = pairs
@@ -407,7 +443,7 @@ mod tests {
     }
 
     fn compiled_header_names(row: RouteRow) -> Vec<String> {
-        compile(vec![row], &RouteTable::default())
+        table_of(vec![row], &RouteTable::default())
             .headers("a.example")
             .unwrap()
             .iter()
@@ -416,7 +452,7 @@ mod tests {
     }
 
     fn compiled_request_header_names(row: RouteRow) -> Vec<String> {
-        compile(vec![row], &RouteTable::default())
+        table_of(vec![row], &RouteTable::default())
             .find("a.example", "/")
             .unwrap()
             .request_headers
@@ -482,7 +518,7 @@ mod tests {
         carrying
             .response_headers
             .insert("x-powered-by".to_string(), None);
-        let table = compile(vec![carrying], &RouteTable::default());
+        let table = table_of(vec![carrying], &RouteTable::default());
         let mutations = table.headers("a.example").unwrap();
         assert_eq!(mutations.len(), 1);
         assert_eq!(mutations[0].0, "x-powered-by");
@@ -511,7 +547,7 @@ mod tests {
 
     #[test]
     fn a_changed_timeout_replaces_the_upstream() {
-        let first = compile(
+        let first = table_of(
             vec![row("a.example", "/*", "https://origin.example")],
             &RouteTable::default(),
         );
@@ -519,7 +555,7 @@ mod tests {
 
         let mut changed = row("a.example", "/*", "https://origin.example");
         changed.timeout_ms = 5_000;
-        let second = compile(vec![changed], &first);
+        let second = table_of(vec![changed], &first);
         let after = &second.find("a.example", "/").unwrap().upstream;
         assert!(!Arc::ptr_eq(&before, after));
         assert_eq!(after.timeout, Duration::from_millis(5_000));

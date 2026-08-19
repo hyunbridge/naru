@@ -1,4 +1,4 @@
-//! Connection acceptance for HTTP/1.1 and HTTP/2, plaintext and over TLS.
+//! Connection acceptance: HTTP/1.1 and HTTP/2 over TCP, HTTP/3 over QUIC.
 //!
 //! Listeners own framing and connection lifetime and nothing else. They hand
 //! `http` parts and a body to [`crate::serve::Engine`], which is why a third
@@ -62,6 +62,21 @@ pub async fn serve_tls(
         let engine = Arc::clone(&engine);
         let acceptor = acceptor.clone();
         async move {
+            // A plaintext request on the TLS port is a mistake worth naming.
+            // Left to rustls it fails as a TLS alert, which a client reads as
+            // bytes with no status line — curl calls it "Received HTTP/0.9 when
+            // not allowed", which reads as this server being broken rather than
+            // as `http://` on an `https://` port. nginx and Go both answer in
+            // plaintext instead, and so does this.
+            match tokio::time::timeout(limits.tls_handshake_timeout, plaintext_probe(&stream)).await
+            {
+                Ok(Ok(true)) => return refuse_plaintext(stream).await,
+                Ok(Ok(false)) => {}
+                // Nothing arrived, or the peer left. Either way there is no
+                // handshake to attempt.
+                _ => return,
+            }
+
             let Ok(Ok(tls)) =
                 tokio::time::timeout(limits.tls_handshake_timeout, acceptor.accept(stream)).await
             else {
@@ -114,36 +129,50 @@ pub async fn serve_h3(
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let slots = Arc::new(Semaphore::new(limits.max_connections as usize));
+    // Held rather than detached: `endpoint.close` severs every connection at
+    // once, so shutdown has to be able to wait for them the way the TCP path
+    // waits on its graceful watcher.
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             accepted = endpoint.accept() => {
                 let Some(incoming) = accepted else { break };
                 let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
                 let engine = Arc::clone(&engine);
-                tokio::spawn(async move {
+                let shutdown = shutdown.clone();
+                connections.spawn(async move {
                     let _slot = permit;
-                    if let Err(error) = serve_quic_connection(engine, incoming).await {
+                    if let Err(error) = serve_quic_connection(engine, incoming, shutdown).await {
                         tracing::debug!(%error, "http/3 connection ended");
                     }
                 });
             }
+            // Reaping as they finish, so a long-lived listener does not
+            // accumulate a handle per connection it ever served.
+            Some(_) = connections.join_next() => {}
             _ = shutdown.changed() => {
                 if *shutdown.borrow() { break; }
             }
         }
     }
-    // Tell peers to stop using this endpoint, then let in-flight streams drain.
+    // Each connection has its own copy of the signal and is sending GOAWAY;
+    // give them the drain window before the endpoint stops answering at all.
+    let drain = async { while connections.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
     endpoint.close(0u32.into(), b"shutting down");
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, endpoint.wait_idle()).await;
+    // `close` has already sent CONNECTION_CLOSE; this only lets it be
+    // retransmitted, and must not spend the drain budget a second time — the
+    // whole shutdown is bounded by NARU_SHUTDOWN_TIMEOUT_SECS above it.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), endpoint.wait_idle()).await;
     Ok(())
 }
 
 async fn serve_quic_connection(
     engine: Arc<Engine>,
     incoming: quinn::Incoming,
+    mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let connection = incoming.await?;
-    let peer = connection.remote_address().ip();
     // The name the certificate was chosen for, exactly as on TCP, so the same
     // host check applies to a transport that never sees a TLS record.
     let sni: Option<Arc<str>> = connection
@@ -152,16 +181,46 @@ async fn serve_quic_connection(
         .and_then(|data| data.server_name.clone())
         .map(|name| name.to_ascii_lowercase().into());
 
-    let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection)).await?;
-    while let Some(resolver) = h3.accept().await? {
-        let engine = Arc::clone(&engine);
-        let sni = sni.clone();
-        tokio::spawn(async move {
-            if let Err(error) = serve_h3_request(engine, resolver, peer, sni).await {
-                tracing::debug!(%error, "http/3 request failed");
+    // A QUIC connection survives its peer changing address, so the peer is read
+    // per request rather than once: a migrated client would otherwise be
+    // forwarded — and rate-limited, and logged — under an address it left.
+    let quic = connection.clone();
+    let mut h3 = h3::server::builder()
+        // h3 buffers a whole field section before anything can inspect it, and
+        // its own ceiling is unbounded. The engine's header limit rejects the
+        // request afterwards, which is too late to matter for the memory.
+        .max_field_section_size(engine.limits.max_header_bytes)
+        .build(h3_quinn::Connection::new(connection))
+        .await?;
+
+    let mut requests = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = h3.accept() => {
+                let Some(resolver) = accepted? else { break };
+                let engine = Arc::clone(&engine);
+                let sni = sni.clone();
+                let peer = quic.remote_address().ip();
+                requests.spawn(async move {
+                    if let Err(error) = serve_h3_request(engine, resolver, peer, sni).await {
+                        tracing::debug!(%error, "http/3 request failed");
+                    }
+                });
             }
-        });
+            Some(_) = requests.join_next() => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+            }
+        }
     }
+    // GOAWAY names the last request this connection will answer, so a client
+    // knows which of its own requests to retry elsewhere rather than inferring
+    // it from a connection that simply stopped. Sending it a second time when
+    // `accept` already did is a no-op.
+    let _ = h3.shutdown(0).await;
+    // In-flight streams are independent of the accept loop, but they belong to
+    // this connection: it stays open until they have sent their last frame.
+    while requests.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -208,6 +267,50 @@ async fn serve_h3_request(
     Ok(())
 }
 
+/// Whether the first byte on the wire begins an HTTP request rather than TLS.
+///
+/// `peek` does not consume, so a real handshake reaches rustls untouched. A TLS
+/// record starts with its content type — 0x16 for a handshake — and every HTTP
+/// method starts with an uppercase letter, so one byte separates them without
+/// guessing.
+async fn plaintext_probe(stream: &tokio::net::TcpStream) -> std::io::Result<bool> {
+    let mut first = [0u8; 1];
+    match stream.peek(&mut first).await? {
+        0 => Ok(false),
+        _ => Ok(first[0].is_ascii_uppercase()),
+    }
+}
+
+/// Say what went wrong, in the protocol the client actually spoke.
+async fn refuse_plaintext(mut stream: tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt;
+
+    // Take the request off the socket before answering. The probe only peeked,
+    // and closing a connection with unread data still in the receive buffer
+    // makes the kernel send RST rather than FIN — which can discard the very
+    // response being written, putting the client back to seeing nothing useful.
+    // Whatever is already buffered is enough; there is no reason to wait for a
+    // request that will not be served.
+    let mut scratch = [0u8; 4096];
+    while let Ok(read) = stream.try_read(&mut scratch) {
+        if read == 0 {
+            break;
+        }
+    }
+    const BODY: &str = "This is an HTTPS port. Send TLS.";
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         Server: {}\r\n\r\n{BODY}",
+        BODY.len(),
+        crate::serve::SERVER_TOKEN,
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
 fn http1_builder(limits: &ConnectionLimits) -> http1::Builder {
     let mut builder = http1::Builder::new();
     // hyper needs a timer installed before any of its timeouts can arm.
@@ -221,7 +324,7 @@ fn http1_builder(limits: &ConnectionLimits) -> http1::Builder {
 fn http2_builder(limits: &ConnectionLimits) -> http2::Builder<TokioExecutor> {
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder.timer(TokioTimer::new());
-    builder.max_concurrent_streams(limits.max_h2_streams);
+    builder.max_concurrent_streams(limits.max_streams);
     builder.keep_alive_interval(H2_KEEPALIVE_INTERVAL);
     builder.keep_alive_timeout(H2_KEEPALIVE_TIMEOUT);
     builder
@@ -285,10 +388,89 @@ mod tests {
     fn limits() -> ConnectionLimits {
         ConnectionLimits {
             max_connections: 64,
-            max_h2_streams: 100,
+            max_streams: 100,
             header_read_timeout: std::time::Duration::from_secs(15),
             tls_handshake_timeout: std::time::Duration::from_secs(10),
         }
+    }
+
+    /// `http://` on the TLS port is a common mistake, and what a client is told
+    /// about it is the whole value here. Left to rustls it gets alert bytes and
+    /// reports something that sounds like a server defect.
+    #[tokio::test]
+    async fn a_plaintext_request_on_the_tls_port_is_answered_in_plaintext() {
+        let engine = Engine::new(
+            Arc::new(RouteStore::new()),
+            RequestLimits {
+                max_target_bytes: 8192,
+                max_path_bytes: 4096,
+                max_headers: 100,
+                max_header_bytes: 16384,
+            },
+            1024,
+            None,
+            crate::acme::ChallengeAnswers::new(),
+        );
+        let resolver = crate::certs::DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let cert_pem = cert.pem();
+        resolver
+            .install_for_host("example.test", &cert_pem, &key_pair.serialize_pem())
+            .unwrap();
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(Arc::new(crate::certs::server_config(resolver)));
+        let (listener, addr) = bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server = tokio::spawn(serve_tls(engine, listener, acceptor, limits(), rx));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response)
+            .await
+            .unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "a client that spoke HTTP must be answered in HTTP: {response}"
+        );
+        assert!(response.contains("HTTPS port"), "and told why: {response}");
+
+        // And the probe must leave a real handshake alone. Reading the first
+        // byte instead of peeking at it consumed the start of the ClientHello
+        // and broke TLS on this port entirely, which the plaintext half of this
+        // test could not see. Asserting failure would not have caught it
+        // either — the handshake has to succeed.
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(
+                rustls_pemfile::certs(&mut cert_pem.as_bytes())
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let connected = tokio_rustls::TlsConnector::from(Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ))
+        .connect(
+            rustls::pki_types::ServerName::try_from("example.test").unwrap(),
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+        )
+        .await;
+        assert!(
+            connected.is_ok(),
+            "the probe must hand an untouched ClientHello to rustls: {:?}",
+            connected.err()
+        );
+
+        let _ = tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
     }
 
     /// A keep-alive connection must survive more than one request. Wrapping a
@@ -334,5 +516,131 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    /// The third transport, end to end: a real QUIC handshake, a real h3
+    /// request, and the same answers the TLS listener gives. It covers what
+    /// only exists on this path — the SNI carried out of a handshake with no
+    /// TLS records, the field-section ceiling h3 leaves unbounded by default,
+    /// and a listener that has to stop without hanging.
+    #[tokio::test]
+    async fn http3_answers_from_the_same_engine() {
+        let engine = Engine::new(
+            Arc::new(RouteStore::new()),
+            RequestLimits {
+                max_target_bytes: 8192,
+                max_path_bytes: 4096,
+                max_headers: 100,
+                max_header_bytes: 16384,
+            },
+            1024,
+            Some(http::HeaderValue::from_static("h3=\":443\"")),
+            crate::acme::ChallengeAnswers::new(),
+        );
+        let resolver = crate::certs::DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let cert_pem = cert.pem();
+        resolver
+            .install_for_host("example.test", &cert_pem, &key_pair.serialize_pem())
+            .unwrap();
+
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(
+            crate::certs::quic_server_config(resolver),
+        )
+        .unwrap();
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server = tokio::spawn(serve_h3(engine, endpoint, limits(), rx));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(
+                rustls_pemfile::certs(&mut cert_pem.as_bytes())
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut tls =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        )));
+        let connection = client
+            .connect(addr, "example.test")
+            .unwrap()
+            .await
+            .expect("the quic handshake must complete against the shared resolver");
+        let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection))
+            .await
+            .unwrap();
+        let driving =
+            tokio::spawn(
+                async move { futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await },
+            );
+
+        let status = |uri: &str, sender: &mut h3::client::SendRequest<_, Bytes>| {
+            let request = http::Request::builder().uri(uri).body(()).unwrap();
+            let mut sender = sender.clone();
+            async move {
+                let mut stream = sender.send_request(request).await?;
+                stream.finish().await?;
+                Ok::<_, h3::error::StreamError>(stream.recv_response().await?.status())
+            }
+        };
+
+        assert_eq!(
+            status("https://example.test/", &mut sender).await.unwrap(),
+            404,
+            "an unrouted host is a 404 here, exactly as it is over TCP"
+        );
+
+        // The 421 check compares the handshake name to the request host. Over
+        // QUIC that name comes out of `handshake_data`, not a TLS record, so
+        // this is the only place the check is proven for HTTP/3.
+        assert_eq!(
+            status("https://other.test/", &mut sender).await.unwrap(),
+            421,
+            "a host that is not the one the certificate was chosen for"
+        );
+
+        // h3 accepts an unbounded field section unless told otherwise, and the
+        // engine's own header limit only applies once the bytes are already
+        // buffered. Asserting the response status would not prove anything —
+        // the engine answers 431 either way. What the ceiling changes is that
+        // it reaches the client in SETTINGS, so the request is never sent.
+        let oversized = http::Request::builder()
+            .uri("https://example.test/")
+            .header("x-big", "a".repeat(32 * 1024))
+            .body(())
+            .unwrap();
+        assert!(
+            matches!(
+                sender.clone().send_request(oversized).await,
+                Err(h3::error::StreamError::HeaderTooBig { .. })
+            ),
+            "the field-section ceiling must be advertised, not left to the engine"
+        );
+
+        // Shutdown has to end the listener, not wait out the drain window: the
+        // endpoint used to be closed under the connections instead.
+        let _ = tx.send(true);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                .await
+                .is_ok(),
+            "the listener must stop when told to"
+        );
+        let _ = driving.await;
     }
 }

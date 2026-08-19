@@ -44,6 +44,12 @@ pub struct Metrics {
     pub acme_issuance_failures: AtomicU64,
     /// When the routing table last loaded, in epoch seconds. Zero until it has.
     pub last_route_sync: AtomicU64,
+    /// Tasks that panicked. Unwinding keeps a panic to the one connection it
+    /// was serving, which is why `panic = "abort"` was refused — but that is an
+    /// argument for containing them, not for not knowing.
+    pub panics: AtomicU64,
+    /// Rows the control plane sent that the current table could not use.
+    pub routes_rejected: AtomicU64,
 }
 
 impl Metrics {
@@ -247,6 +253,7 @@ impl Engine {
             Ok(upstream) => relay(upstream, permit),
             Err(error) => {
                 tracing::warn!(
+                    kind = error.kind(),
                     %error,
                     host = %request.host.name,
                     upstream = %route.upstream.url,
@@ -459,7 +466,9 @@ pub fn http_date(secs: u64) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectionLimits {
     pub max_connections: u64,
-    pub max_h2_streams: u32,
+    /// Concurrent requests per connection: HTTP/2 streams, and the QUIC bidi
+    /// stream ceiling that means the same thing for HTTP/3.
+    pub max_streams: u32,
     pub header_read_timeout: Duration,
     pub tls_handshake_timeout: Duration,
 }
