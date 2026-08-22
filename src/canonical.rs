@@ -126,6 +126,22 @@ pub fn canonicalize_host_name(host: &str) -> Result<String, HostError> {
     Ok(ascii)
 }
 
+/// What every URL Naru accepts — from configuration or from the control plane —
+/// has in common: a real host, and nothing smuggled into the userinfo, query, or
+/// fragment. Scheme and path rules differ by caller and stay with the caller.
+///
+/// Stated once because the two checks had drifted apart: one rejected a path and
+/// the other allowed one, and nothing said which difference was deliberate.
+pub fn parse_origin(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    (url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PathError {
     #[error("path must start with '/'")]
@@ -224,12 +240,7 @@ pub fn canonicalize_path_with_limit(raw: &str, max_bytes: u64) -> Result<String,
 }
 
 fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    char::from(b).to_digit(16).map(|v| v as u8)
 }
 
 #[cfg(test)]

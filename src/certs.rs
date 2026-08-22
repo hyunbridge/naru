@@ -172,9 +172,10 @@ pub(crate) fn certified_key(cert_pem: &str, key_pem: &str) -> Result<CertifiedKe
 /// a TCP handshake. That the certificates come from the same resolver is the
 /// point — a host activates once and is served over both transports.
 pub fn quic_server_config(resolver: Arc<DynamicCertResolver>) -> rustls::ServerConfig {
-    let mut config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
+    let mut config =
+        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h3".to_vec()];
     config
 }
@@ -210,8 +211,10 @@ mod tests {
     }
 
     fn self_signed_for(names: Vec<String>) -> (String, String) {
-        let rcgen::CertifiedKey { cert, key_pair } =
-            rcgen::generate_simple_self_signed(names).unwrap();
+        let rcgen::CertifiedKey {
+            cert,
+            signing_key: key_pair,
+        } = rcgen::generate_simple_self_signed(names).unwrap();
         (cert.pem(), key_pair.serialize_pem())
     }
 
@@ -299,12 +302,16 @@ mod tests {
     fn rejects_malformed_pem() {
         let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         let (cert, key) = self_signed("a.example");
-        assert!(resolver
-            .install_for_host("a.example", "not a cert", &key)
-            .is_err());
-        assert!(resolver
-            .install_for_host("a.example", &cert, "not a key")
-            .is_err());
+        assert!(
+            resolver
+                .install_for_host("a.example", "not a cert", &key)
+                .is_err()
+        );
+        assert!(
+            resolver
+                .install_for_host("a.example", &cert, "not a key")
+                .is_err()
+        );
     }
 
     async fn handshake(version: &'static rustls::SupportedProtocolVersion) {

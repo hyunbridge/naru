@@ -10,14 +10,15 @@
 //! challenge types it did not use, and validity checking with no tolerance for
 //! clock skew — three defects a maintained client does not have.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
     NewOrder, OrderStatus, RetryPolicy,
 };
+use tracing::info;
 
 /// The challenge types naru can answer.
 ///
@@ -60,18 +61,20 @@ pub struct Challenge {
     pub response: String,
 }
 
-/// Where a challenge answer is published so that *any* edge can serve it.
+/// What an in-flight issuance hands back so it can survive being interrupted.
+///
+/// Challenge answers go here because the CA reaches whichever edge the balancer
+/// picks, rarely the one that ordered. The order URL goes here for a different
+/// reason: it is the only way to resume rather than restart, and it has to be
+/// recorded the moment the order exists — not when issuance finishes, which is
+/// exactly when there is nothing left to resume.
 #[async_trait]
 pub trait ChallengePublisher: Send + Sync {
+    /// The order this issuance will drive, as soon as the CA has named it.
+    async fn order_created(&self, order_url: &str) -> Result<()>;
     async fn publish(&self, host: &str, challenge: &Challenge) -> Result<()>;
     /// Called once the CA has accepted, so the answer stops being served.
     async fn retire(&self, host: &str, challenge: &Challenge) -> Result<()>;
-}
-
-#[derive(Debug, Clone)]
-pub struct Obtained {
-    pub order_url: String,
-    pub certificate_pem: String,
 }
 
 #[async_trait]
@@ -80,14 +83,16 @@ pub trait CertificateAuthority: Send + Sync {
     ///
     /// `resume` is a previously persisted order URL; passing it picks that order
     /// up rather than spending a new one. `csr_der` is finalized as-is, so the
-    /// private key never leaves the caller.
+    /// private key never leaves the caller. Returns the certificate chain as
+    /// PEM; the order's own URL reaches the caller through the publisher, which
+    /// hears about it early enough to be worth resuming from.
     async fn obtain(
         &self,
         host: &str,
         resume: Option<&str>,
         csr_der: &[u8],
         publisher: &dyn ChallengePublisher,
-    ) -> Result<Obtained>;
+    ) -> Result<String>;
 }
 
 /// How the account is reached: a directory URL, and optionally extra trust for
@@ -123,7 +128,6 @@ pub async fn register(
             let key = URL_SAFE_NO_PAD
                 .decode(key_b64)
                 .context("NARU_ACME_EAB_HMAC_KEY must be base64url without padding")?;
-            instant_acme::ExternalAccountKey::new(kid.to_string(), &key);
             Ok::<_, anyhow::Error>(instant_acme::ExternalAccountKey::new(kid.to_string(), &key))
         })
         .transpose()?;
@@ -173,20 +177,56 @@ impl CertificateAuthority for InstantAcme {
         resume: Option<&str>,
         csr_der: &[u8],
         publisher: &dyn ChallengePublisher,
-    ) -> Result<Obtained> {
-        let mut order = match resume {
-            Some(url) => self
-                .account
-                .order(url.to_string())
-                .await
-                .context("resume the ACME order")?,
+    ) -> Result<String> {
+        // Resuming is an optimization, never an obligation. An order is not
+        // durable — Let's Encrypt expires one in seven days and its
+        // authorizations in thirty — so a stored URL can refer to something
+        // that has aged out, gone invalid, or is simply no longer there. Every
+        // one of those is unrecoverable, and treating any of them as an error
+        // would wedge the host permanently: the URL is persisted, so each retry
+        // would resume the same dead order and fail the same way forever.
+        // Falling back to a new order costs one order against the rate limit,
+        // once, and is the only thing that ever gets the host serving again.
+        let mut resumed = None;
+        if let Some(url) = resume {
+            match self.account.order(url.to_string()).await {
+                Ok(mut existing) => match existing.refresh().await.map(|state| state.status) {
+                    // Finalized already, or being signed right now. `poll_ready`
+                    // below returns only on Ready or Invalid, so left to it an
+                    // order the CA had already signed would be polled until the
+                    // retry policy gave up.
+                    Ok(OrderStatus::Valid | OrderStatus::Processing) => {
+                        return existing
+                            .poll_certificate(&RetryPolicy::default())
+                            .await
+                            .context("download the certificate of a resumed order");
+                    }
+                    Ok(OrderStatus::Pending | OrderStatus::Ready) => resumed = Some(existing),
+                    Ok(OrderStatus::Invalid) => {
+                        info!(%host, "the stored order is invalid; ordering a new one")
+                    }
+                    Err(error) => {
+                        info!(%host, %error, "the stored order could not be read; ordering a new one")
+                    }
+                },
+                Err(error) => {
+                    info!(%host, %error, "the stored order is gone; ordering a new one")
+                }
+            }
+        }
+
+        let mut order = match resumed {
+            Some(order) => order,
             None => self
                 .account
                 .new_order(&NewOrder::new(&[Identifier::Dns(host.to_string())]))
                 .await
                 .context("create an ACME order")?,
         };
-        let order_url = order.url().to_string();
+        // Before any challenge work, so that whatever happens next there is an
+        // order to come back to instead of a fresh one to spend. Written after
+        // the fallback above, so a replaced order replaces the stored URL too.
+        publisher.order_created(order.url()).await?;
 
         // Publish the answer before telling the CA anything is ready: the CA
         // may reach any edge, so it has to be in the control plane first.
@@ -261,15 +301,10 @@ impl CertificateAuthority for InstantAcme {
             .finalize_csr(csr_der)
             .await
             .context("finalize the order")?;
-        let certificate_pem = order
+        order
             .poll_certificate(&RetryPolicy::default())
             .await
-            .context("download the certificate")?;
-
-        Ok(Obtained {
-            order_url,
-            certificate_pem,
-        })
+            .context("download the certificate")
     }
 }
 

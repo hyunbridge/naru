@@ -9,8 +9,9 @@ use crate::acme::ca::{CertificateAuthority, Challenge, ChallengePublisher};
 use crate::acme::identity::Identity;
 use crate::acme::store::{AcmeAccount, AcmeChallenge, AcmeOrder, AcmeStore};
 use crate::acme::{cert, secrets};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub struct Issuer<'a, S: AcmeStore + ?Sized> {
@@ -68,42 +69,49 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
         self.store
             .save_account(&AcmeAccount {
                 directory: self.directory.clone(),
-                account_url: None,
                 encrypted_keys,
             })
             .await?;
         Ok(())
     }
 
-    /// Issue or renew as needed, returning the order carrying the certificate.
+    /// Issue or renew as needed.
+    ///
+    /// `Ok(None)` means there was nothing to do *yet* — the host is inside its
+    /// failure backoff. That is deliberately not an error: it used to be one,
+    /// and since the loop ticks every five seconds it drove
+    /// `naru_acme_issuance_failures_total` up by twelve a minute per backed-off
+    /// host. The one counter that exists to catch renewal failing quietly was
+    /// being filled by the backoff working exactly as designed.
     pub async fn ensure_certificate(
         &self,
         ca: &dyn CertificateAuthority,
         host: &str,
         now: u64,
-    ) -> Result<AcmeOrder> {
+    ) -> Result<Option<AcmeOrder>> {
         if let Some(existing) = self
             .store
             .load_order_for_host(&self.directory, host)
             .await?
         {
-            if existing.status == "VALID" && existing.certificate.is_some() {
-                if let Some(not_after) = existing.not_after {
-                    if not_after.saturating_sub(now) > self.renewal_window_secs {
-                        return Ok(existing);
-                    }
-                }
+            if existing.status == "VALID"
+                && existing.certificate.is_some()
+                && let Some(not_after) = existing.not_after
+                && not_after.saturating_sub(now) > self.renewal_window_secs
+            {
+                return Ok(Some(existing));
             }
             // Retrying a rejected order every tick is the fastest way to get
             // rate-limited by the CA.
-            if existing.status == "FAILED" && existing.retry_at.is_some_and(|at| at > now) {
-                return Err(anyhow!(
-                    "issuance for {host} deferred until {}",
-                    existing.retry_at.unwrap()
-                ));
+            if existing.status == "FAILED"
+                && let Some(retry_at) = existing.retry_at
+                && retry_at > now
+            {
+                tracing::debug!(%host, retry_at, "issuance is backing off");
+                return Ok(None);
             }
         }
-        self.issue_for_host(ca, host, now).await
+        self.issue_for_host(ca, host, now).await.map(Some)
     }
 
     /// One full issuance, persisting each step.
@@ -180,7 +188,7 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
                         key_pem.as_bytes(),
                     )
                     .await?;
-                    record.status = "FINALIZING".to_string();
+                    record.status = "ISSUING".to_string();
                     self.store.update_order(record).await?;
                     key_pem
                 }
@@ -192,18 +200,27 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
             answers: self.answers,
             order_id: record.order_id.clone(),
             expires_at: now + self.challenge_ttl_secs,
+            order_url: Mutex::new(None),
         };
-        let obtained = ca
+        let outcome = ca
             .obtain(host, record.order_url.as_deref(), &csr_der, &publisher)
-            .await?;
+            .await;
+
+        // Carried back before the `?`, and that ordering is the whole fix: the
+        // URL used to be recorded only on the success path, so a failure left
+        // nothing to resume and every retry spent a fresh order against the
+        // CA's rate limit. `issue_for_host` persists this record either way.
+        if let Some(url) = publisher.order_url.lock().unwrap().take() {
+            record.order_url = Some(url);
+        }
+        let certificate_pem = outcome?;
 
         // Validate before recording success: a chain we cannot verify must not
         // reach the activation path.
-        let info = cert::validate_certificate(&obtained.certificate_pem, host, now)?;
+        let info = cert::validate_certificate(&certificate_pem, host, now)?;
 
-        record.order_url = Some(obtained.order_url);
         record.status = "VALID".to_string();
-        record.certificate = Some(obtained.certificate_pem);
+        record.certificate = Some(certificate_pem);
         record.not_after = Some(info.not_after);
         self.store.update_order(record).await?;
         Ok(())
@@ -217,6 +234,9 @@ struct StorePublisher<'a, S: AcmeStore + ?Sized> {
     answers: &'a crate::acme::ChallengeAnswers,
     order_id: String,
     expires_at: u64,
+    /// The URL the CA named for this order, read back by `drive` whether the
+    /// issuance went on to succeed or not.
+    order_url: Mutex<Option<String>>,
 }
 
 impl<S: AcmeStore + ?Sized> StorePublisher<'_, S> {
@@ -244,6 +264,11 @@ impl<S: AcmeStore + ?Sized> StorePublisher<'_, S> {
 
 #[async_trait]
 impl<S: AcmeStore + ?Sized> ChallengePublisher for StorePublisher<'_, S> {
+    async fn order_created(&self, order_url: &str) -> Result<()> {
+        *self.order_url.lock().unwrap() = Some(order_url.to_string());
+        Ok(())
+    }
+
     async fn publish(&self, host: &str, challenge: &Challenge) -> Result<()> {
         self.write(host, challenge, "ACTIVE").await
     }
@@ -256,10 +281,11 @@ impl<S: AcmeStore + ?Sized> ChallengePublisher for StorePublisher<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acme::ca::{ChallengeKind, Obtained};
+    use crate::acme::ca::ChallengeKind;
     use crate::acme::hpke;
     use crate::acme::store::InMemoryStore;
     use rcgen::{CertificateParams, KeyPair};
+    use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn identity(edge_id: &str) -> Identity {
@@ -284,16 +310,20 @@ mod tests {
     fn fake_response(kind: ChallengeKind) -> String {
         match kind {
             ChallengeKind::Http01 => "resp-http-01".to_string(),
-            ChallengeKind::TlsAlpn01 => base64::Engine::encode(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                [9u8; 32],
-            ),
+            ChallengeKind::TlsAlpn01 => {
+                base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [9u8; 32])
+            }
         }
     }
 
     /// A CA that publishes both challenge types, then signs or fails.
+    ///
+    /// It records what it was asked to resume, because that is the only way to
+    /// see the difference between resuming an order and spending a fresh one —
+    /// the record that comes back looks the same either way.
     struct FakeCa {
         orders: AtomicU32,
+        resumed: StdMutex<Vec<Option<String>>>,
         fail: bool,
     }
 
@@ -301,14 +331,23 @@ mod tests {
         fn new() -> FakeCa {
             FakeCa {
                 orders: AtomicU32::new(0),
+                resumed: StdMutex::new(Vec::new()),
                 fail: false,
             }
         }
         fn failing() -> FakeCa {
             FakeCa {
                 orders: AtomicU32::new(0),
+                resumed: StdMutex::new(Vec::new()),
                 fail: true,
             }
+        }
+        /// What `resume` carried on each call, oldest first.
+        fn resume_arguments(&self) -> Vec<Option<String>> {
+            self.resumed.lock().unwrap().clone()
+        }
+        fn order_count(&self) -> u32 {
+            self.orders.load(Ordering::SeqCst)
         }
     }
 
@@ -317,11 +356,17 @@ mod tests {
         async fn obtain(
             &self,
             host: &str,
-            _resume: Option<&str>,
+            resume: Option<&str>,
             _csr_der: &[u8],
             publisher: &dyn ChallengePublisher,
-        ) -> Result<Obtained> {
+        ) -> Result<String> {
             self.orders.fetch_add(1, Ordering::SeqCst);
+            self.resumed
+                .lock()
+                .unwrap()
+                .push(resume.map(str::to_string));
+            // A real CA names the order before anything else can happen to it.
+            publisher.order_created("https://acme.test/order/1").await?;
             for kind in [ChallengeKind::Http01, ChallengeKind::TlsAlpn01] {
                 publisher
                     .publish(
@@ -350,14 +395,11 @@ mod tests {
                     .await?;
             }
             let key = KeyPair::generate().unwrap();
-            Ok(Obtained {
-                order_url: "https://acme.test/order/1".into(),
-                certificate_pem: CertificateParams::new(vec![host.to_string()])
-                    .unwrap()
-                    .self_signed(&key)
-                    .unwrap()
-                    .pem(),
-            })
+            Ok(CertificateParams::new(vec![host.to_string()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap()
+                .pem())
         }
     }
 
@@ -380,7 +422,8 @@ mod tests {
         let order = Issuer::new(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::new(), "example.com", now())
             .await
-            .unwrap();
+            .unwrap()
+            .expect("a host with no order is issued for, not deferred");
 
         assert_eq!(order.status, "VALID");
         assert!(order.certificate.is_some());
@@ -448,10 +491,12 @@ mod tests {
         let answers = answers();
         let issuer = Issuer::new(&store, &answers, &a, "dir");
 
-        assert!(issuer
-            .ensure_certificate(&FakeCa::failing(), "example.com", now())
-            .await
-            .is_err());
+        assert!(
+            issuer
+                .ensure_certificate(&FakeCa::failing(), "example.com", now())
+                .await
+                .is_err()
+        );
         let record = store
             .load_order_for_host("dir", "example.com")
             .await
@@ -465,10 +510,65 @@ mod tests {
             "the persisted error must name the cause, not just the step"
         );
 
-        assert!(issuer
-            .ensure_certificate(&FakeCa::failing(), "example.com", now())
+        // Inside the backoff this is "nothing to do", not a failure. The loop
+        // ticks every five seconds; counting each of these as an issuance
+        // failure buried the one signal that catches renewal dying quietly.
+        let ca = FakeCa::failing();
+        assert!(matches!(
+            issuer.ensure_certificate(&ca, "example.com", now()).await,
+            Ok(None)
+        ));
+        assert_eq!(
+            ca.order_count(),
+            0,
+            "a backed-off host must not reach the CA at all"
+        );
+    }
+
+    /// The order URL has to be persisted the moment the CA names it, not when
+    /// issuance succeeds — a failed attempt is exactly when there is something
+    /// to resume, and restarting instead spends a fresh order against the CA's
+    /// rate limit on every retry.
+    #[tokio::test]
+    async fn a_failed_attempt_leaves_an_order_to_resume() {
+        let a = identity("edge-a");
+        let store = store_with(&[&a]).await;
+        let answers = answers();
+        let issuer = Issuer::new(&store, &answers, &a, "dir");
+
+        let failing = FakeCa::failing();
+        assert!(
+            issuer
+                .ensure_certificate(&failing, "example.com", now())
+                .await
+                .is_err()
+        );
+        assert_eq!(failing.resume_arguments(), [None], "the first order is new");
+
+        let record = store
+            .load_order_for_host("dir", "example.com")
             .await
-            .is_err());
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.order_url.as_deref(),
+            Some("https://acme.test/order/1"),
+            "a failed order must still be recorded"
+        );
+
+        // Past the backoff, the retry picks that order up again.
+        let retry = FakeCa::new();
+        let later = record.retry_at.unwrap() + 1;
+        issuer
+            .ensure_certificate(&retry, "example.com", later)
+            .await
+            .unwrap()
+            .expect("past the backoff, issuance runs");
+        assert_eq!(
+            retry.resume_arguments(),
+            [Some("https://acme.test/order/1".to_string())],
+            "the retry must resume the order, not order again"
+        );
     }
 
     #[tokio::test]

@@ -97,7 +97,11 @@ impl Matcher {
         match self {
             Matcher::Exact(p) => path == p,
             Matcher::Prefix(base) => {
-                base.is_empty() || path == base || path.starts_with(&format!("{base}/"))
+                base.is_empty()
+                    || path == base
+                    || path
+                        .strip_prefix(base.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
             }
         }
     }

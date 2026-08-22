@@ -6,8 +6,8 @@
 //! per edge; see [`crate::acme::secrets`].
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::collections::HashMap;
@@ -31,8 +31,8 @@ impl From<crate::supabase::Error> for StoreError {
 /// Binary columns cross as standard base64. Stated once here rather than by
 /// mirroring every type into a parallel set of wire structs.
 mod base64_bytes {
-    use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as B64;
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
@@ -85,12 +85,16 @@ pub struct Lease {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AcmeAccount {
     pub directory: String,
-    pub account_url: Option<String>,
     #[serde(default)]
     pub encrypted_keys: Vec<RecipientCipher>,
 }
 
-/// A persisted order for one host. Statuses: PENDING, FINALIZING, VALID, FAILED.
+/// A persisted order for one host.
+///
+/// PENDING is a record with nothing sent yet; ISSUING means the certificate key
+/// exists and is sealed, so a resumed attempt must finalize with that key rather
+/// than mint another; VALID carries the chain; FAILED carries the reason and the
+/// backoff.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AcmeOrder {
     pub order_id: String,
@@ -147,14 +151,6 @@ pub trait AcmeStore: Send + Sync {
     /// re-sealing a secret requires being able to decrypt it first.
     async fn edge_public_keys(&self) -> Result<Vec<EdgeKey>>;
 
-    /// Active *and live* edges serving `host`. Activation waits for these, and
-    /// only these: a node that is not running cannot serve what it is being
-    /// waited on to agree about.
-    async fn edge_public_keys_for_host(&self, host: &str) -> Result<Vec<EdgeKey>> {
-        let _ = host;
-        self.edge_public_keys().await
-    }
-
     /// Recipients for one host's *certificate* key: the edges assigned to it
     /// and active, without the liveness filter.
     ///
@@ -203,11 +199,6 @@ pub trait AcmeStore: Send + Sync {
     /// on the serving path is a database query any unauthenticated client can
     /// ask for, against the control plane the whole fleet shares.
     async fn active_challenges(&self) -> Result<Vec<AcmeChallenge>>;
-
-    /// Record that this edge decrypted and validated a certificate.
-    async fn record_cert_validated(&self, order_id: &str, edge_id: &str) -> Result<()>;
-    /// Which edges have validated a certificate.
-    async fn cert_validations(&self, order_id: &str) -> Result<Vec<String>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -249,16 +240,6 @@ impl AcmeStore for SupabaseStore {
         Ok(self
             .client
             .rpc("naru_edge_public_keys", &serde_json::json!({}))
-            .await?)
-    }
-
-    async fn edge_public_keys_for_host(&self, host: &str) -> Result<Vec<EdgeKey>> {
-        Ok(self
-            .client
-            .rpc(
-                "naru_edge_public_keys_for_host",
-                &serde_json::json!({ "p_host": host }),
-            )
             .await?)
     }
 
@@ -335,7 +316,6 @@ impl AcmeStore for SupabaseStore {
                 "naru_edge_save_account",
                 &serde_json::json!({
                     "p_directory": account.directory,
-                    "p_account_url": account.account_url,
                     "p_encrypted_keys": account.encrypted_keys,
                 }),
             )
@@ -433,27 +413,6 @@ impl AcmeStore for SupabaseStore {
             })
             .collect())
     }
-
-    async fn record_cert_validated(&self, order_id: &str, edge_id: &str) -> Result<()> {
-        let _: serde_json::Value = self
-            .client
-            .rpc(
-                "naru_edge_record_cert_validated",
-                &serde_json::json!({ "p_order_id": order_id, "p_edge_id": edge_id }),
-            )
-            .await?;
-        Ok(())
-    }
-
-    async fn cert_validations(&self, order_id: &str) -> Result<Vec<String>> {
-        Ok(self
-            .client
-            .rpc(
-                "naru_edge_cert_validations",
-                &serde_json::json!({ "p_order_id": order_id }),
-            )
-            .await?)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -494,7 +453,6 @@ struct Inner {
     accounts: HashMap<String, AcmeAccount>,
     orders: HashMap<String, AcmeOrder>,
     challenges: HashMap<(String, String), AcmeChallenge>,
-    validations: HashMap<String, Vec<String>>,
     next_order: u64,
 }
 
@@ -680,26 +638,6 @@ impl AcmeStore for InMemoryStore {
             .collect();
         active.sort_by(|a, b| (&a.host, &a.token).cmp(&(&b.host, &b.token)));
         Ok(active)
-    }
-
-    async fn record_cert_validated(&self, order_id: &str, edge_id: &str) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        let entry = inner.validations.entry(order_id.to_string()).or_default();
-        if !entry.iter().any(|id| id == edge_id) {
-            entry.push(edge_id.to_string());
-        }
-        Ok(())
-    }
-
-    async fn cert_validations(&self, order_id: &str) -> Result<Vec<String>> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
-            .validations
-            .get(order_id)
-            .cloned()
-            .unwrap_or_default())
     }
 }
 

@@ -36,10 +36,13 @@ is polled on a tick.
 **A test CA is not a CA.** Pebble accepts what Let's Encrypt refuses. Changes
 to `acme/` are not proven until they have run against a real directory.
 
-**Liveness and intent are different facts.** `edges.active` is the operator's
-statement that an edge belongs in the fleet; `last_seen_at` is the edge's own
-statement that it is running. Activation waits on liveness, sealing does not —
-an omitted recipient can never recover its copy. One query cannot answer both.
+**A recipient set is not a quorum.** A secret is sealed per edge, so "which
+edges hold this" is a real question — but nothing waits on the answer. Each edge
+installs what it can open, on its own. The version that did wait counted votes
+against serving edges instead of comparing the two sets, and reassigning a host
+let a certificate go live that its new edge had never seen. Sealing never
+applies the liveness filter either: an omitted recipient can never recover its
+copy, because re-sealing needs a decryptable one.
 
 ## Where things live
 

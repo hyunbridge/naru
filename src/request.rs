@@ -5,7 +5,7 @@
 //! knows which protocol carried the request, which is what keeps adding a
 //! transport from touching routing or proxying.
 
-use crate::canonical::{canonicalize_host, canonicalize_path_with_limit, Host, PathError};
+use crate::canonical::{Host, PathError, canonicalize_host, canonicalize_path_with_limit};
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

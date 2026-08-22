@@ -299,14 +299,10 @@ fn upstream_key(row: &RouteRow, url: &str) -> String {
 /// Plaintext upstreams would silently downgrade a connection the client
 /// believes is protected end to end.
 fn parse_upstream(raw: &str) -> Option<url::Url> {
-    let url = url::Url::parse(raw).ok()?;
-    let ok = url.scheme() == "https"
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none();
-    ok.then_some(url)
+    let url = crate::canonical::parse_origin(raw)?;
+    // A base path is allowed here and nowhere else: an upstream may point at a
+    // prefix of the origin.
+    (url.scheme() == "https").then_some(url)
 }
 
 #[cfg(test)]

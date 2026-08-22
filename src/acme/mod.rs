@@ -22,9 +22,8 @@
 //!   re-validates before it will activate anything.
 //! * [`issue`] — the resumable issuance state machine.
 //! * [`control`] — the loop every edge runs: renew the lease, issue if it holds
-//!   it, and take part in activation either way.
-//! * [`activate`] — a certificate goes live only once every edge serving that
-//!   host holds and has validated it.
+//!   it, and install whatever is ready either way.
+//! * [`activate`] — this edge opening its own sealed copy and installing it.
 
 pub mod activate;
 pub mod ca;
@@ -152,7 +151,7 @@ impl ChallengeAnswers {
 
 #[cfg(test)]
 mod tests {
-    use super::{store::AcmeChallenge, ChallengeAnswers};
+    use super::{ChallengeAnswers, store::AcmeChallenge};
 
     fn challenge(kind: &str, host: &str, response: &str) -> AcmeChallenge {
         AcmeChallenge {
@@ -169,16 +168,17 @@ mod tests {
     /// One replace feeds both kinds, and a retired answer stops being served.
     #[test]
     fn both_kinds_are_replaced_together() {
-        let digest = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            [7u8; 32],
-        );
+        let digest =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [7u8; 32]);
         let answers = ChallengeAnswers::new();
         answers.replace(&[
             challenge("http-01", "A.Example", "tok.thumb"),
             challenge("tls-alpn-01", "b.example", &digest),
         ]);
-        assert_eq!(answers.http01("a.example", "tok").as_deref(), Some("tok.thumb"));
+        assert_eq!(
+            answers.http01("a.example", "tok").as_deref(),
+            Some("tok.thumb")
+        );
         assert!(answers.tls_alpn01("b.example").is_some());
         assert_eq!(answers.http01("a.example", "other"), None);
         assert!(answers.tls_alpn01("a.example").is_none());
@@ -196,7 +196,10 @@ mod tests {
         let answers = ChallengeAnswers::new();
         let published = challenge("http-01", "a.example", "tok.thumb");
         answers.publish(&published);
-        assert_eq!(answers.http01("a.example", "tok").as_deref(), Some("tok.thumb"));
+        assert_eq!(
+            answers.http01("a.example", "tok").as_deref(),
+            Some("tok.thumb")
+        );
 
         answers.retire(&published);
         assert_eq!(answers.http01("a.example", "tok"), None);

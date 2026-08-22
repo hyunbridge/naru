@@ -1,7 +1,7 @@
 //! The issuance control loop.
 //!
 //! Every edge runs this. Only the lease holder talks to the CA; every edge runs
-//! the activation pass, because activation is a vote that needs all of them.
+//! the install pass, because every edge has to open its own sealed copy.
 
 use crate::acme::activate::Activator;
 use crate::acme::ca::{self, CertificateAuthority, Directory};
@@ -32,7 +32,7 @@ pub struct Settings {
 /// The issuance control loop.
 ///
 /// Every edge runs this. Only the lease holder talks to the CA; everyone runs
-/// the activation pass, because activation is a vote that requires all of them.
+/// the install pass, because every edge has to open its own sealed copy.
 pub async fn run(
     store: Arc<dyn AcmeStore>,
     identity: Arc<Identity>,
@@ -60,7 +60,7 @@ pub async fn run(
 
     loop {
         ticker.tick().await;
-        let now = now_secs();
+        let now = crate::serve::now();
 
         // Enrollment publishes this edge's public key and nothing else. Peers
         // cannot seal secrets to an edge that has not published one, so nothing
@@ -83,11 +83,11 @@ pub async fn run(
             }
         }
 
-        // Before anything else: an edge that has gone quiet is one the others
-        // must stop waiting on, and an edge that is here must say so before it
-        // asks them to wait on it.
+        // Nothing in the fleet blocks on this any more — it is how an operator
+        // tells a running edge from one that stopped, and that is enough reason
+        // to keep stamping it.
         if let Err(error) = store.heartbeat().await {
-            warn!(%error, "heartbeat failed; peers may stop counting this edge");
+            warn!(%error, "heartbeat failed; this edge will look stopped in the console");
         }
 
         let leading = match lease.step(now).await {
@@ -124,7 +124,6 @@ pub async fn run(
             }
             drive_issuance(
                 store_ref, &mut lease, &identity, &answers, &metrics, &settings, &hosts, &reissue,
-                now,
             )
             .await;
         } else {
@@ -139,15 +138,15 @@ pub async fn run(
             Err(error) => warn!(%error, "cannot list challenge answers"),
         }
 
-        // A certificate a peer issued becomes live here only once this edge has
-        // decrypted and validated it too.
+        // A certificate a peer issued becomes live here once this edge has
+        // decrypted and validated it. It does not wait for the others.
         if let Err(error) = activator
             .activate_ready(store_ref, &identity, &settings.directory.url, &hosts, now)
             .await
         {
             warn!(
                 error = crate::serve::chain(&error),
-                "certificate activation pass failed"
+                "certificate install pass failed"
             );
         }
     }
@@ -166,7 +165,8 @@ pub async fn run(
 /// covered. Those hosts come back as a list, for a fresh key sealed to the set
 /// that should have it. The alternative was leaving the new edge unable to
 /// serve until the certificate happened to renew — up to the whole renewal
-/// window, during which activation waits for a vote it will never get.
+/// window, during which that host has an edge in rotation that cannot answer
+/// for it.
 async fn reseal_secrets(
     store: &dyn AcmeStore,
     identity: &Identity,
@@ -237,7 +237,6 @@ async fn drive_issuance(
     settings: &Settings,
     hosts: &[String],
     reissue: &[String],
-    now: u64,
 ) {
     let issuer = Issuer::new(store, answers, identity, &settings.directory.url);
 
@@ -304,7 +303,13 @@ async fn drive_issuance(
         // racing the edge that took over — the duplicate orders the lease
         // exists to prevent. A leader that merely overran, with no contender,
         // takes its own lease back and carries on.
-        match lease.step(now_secs()).await {
+        // Read once per host, and used for the issuance too — not just the
+        // lease. Both are answering the same question about the same clock, and
+        // the pass they sit in can run for minutes: on the stale value a
+        // failure's `retry_at` was set short by however long the pass had
+        // already taken, and an expiring certificate looked fresher than it was.
+        let now = crate::serve::now();
+        match lease.step(now).await {
             Ok(true) => {}
             Ok(false) => {
                 warn!("issuance lease lost mid-pass; another edge has taken over");
@@ -317,12 +322,20 @@ async fn drive_issuance(
         }
         let outcome = if reissue.iter().any(|stale| stale == host) {
             info!(%host, "re-issuing: an edge serving this host holds no usable key");
-            issuer.issue_for_host(ca.as_ref(), host, now).await
+            issuer
+                .issue_for_host(ca.as_ref(), host, now)
+                .await
+                .map(Some)
         } else {
             issuer.ensure_certificate(ca.as_ref(), host, now).await
         };
         match outcome {
-            Ok(order) => tracing::debug!(%host, order = %order.order_id, "certificate ready"),
+            Ok(Some(order)) => {
+                tracing::debug!(%host, order = %order.order_id, "certificate ready")
+            }
+            // Backing off after a failure, which the failure itself already
+            // counted.
+            Ok(None) => {}
             Err(error) => {
                 metrics
                     .acme_issuance_failures
@@ -331,13 +344,6 @@ async fn drive_issuance(
             }
         }
     }
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

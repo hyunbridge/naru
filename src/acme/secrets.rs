@@ -32,10 +32,7 @@ fn aad(kind: &str) -> Vec<u8> {
 /// has to answer "was this copy sealed to the key that edge holds now", which a
 /// truncated digest does.
 pub fn key_id(public_key: &[u8]) -> String {
-    Sha256::digest(public_key)[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(&Sha256::digest(public_key)[..8])
 }
 
 /// Seal `plaintext` to the edges entitled to open it.

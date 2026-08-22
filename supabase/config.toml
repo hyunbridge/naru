@@ -18,8 +18,12 @@ site_url = "http://127.0.0.1:3000"
 # Edges are machine identities created by an operator, not self-service.
 enable_signup = false
 
+# This key is the email *provider* switch, not the self-service one: with it
+# off, GoTrue answers every password login with "Email logins are disabled" and
+# no edge can authenticate at all. Self-service is closed by `enable_signup`
+# under [auth] above, which is the setting that actually refuses a stranger.
 [auth.email]
-enable_signup = false
+enable_signup = true
 enable_confirmations = false
 
 # Decides which database role a session lands in: `naru_edge` for an account

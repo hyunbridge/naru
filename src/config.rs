@@ -254,7 +254,12 @@ mod tests {
             "NARU_HTTPS_ADDR",
             "NARU_ACME_DIRECTORY",
         ] {
-            std::env::remove_var(key);
+            // Edition 2024 made this unsafe, and it is right to: the process
+            // environment is global and `remove_var` races any thread reading
+            // it. Sound here only because `from_env` is called from this test
+            // and nowhere else in the suite — a second test touching NARU_* has
+            // to take a lock or stop using the real environment.
+            unsafe { std::env::remove_var(key) };
         }
         let cfg = Config::from_env().unwrap();
         assert_eq!(cfg.edge_id, "edge-1");

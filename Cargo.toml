@@ -1,7 +1,7 @@
 [package]
 name = "naru"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 description = "Multi-tenant TLS-terminating edge: automatic certificates and bounded reverse proxying, driven by a control plane."
@@ -99,13 +99,13 @@ rand = "0.8"
 # reasons, so the chain check compiled by coincidence rather than by request.
 x509-parser = { version = "0.18", default-features = false, features = ["verify-aws"] }
 # Also off ring, so one implementation generates keys, signs and terminates TLS.
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 zeroize = "1"
 instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "aws-lc-rs"] }
 
 [dev-dependencies]
 # Also off ring, so one implementation generates keys, signs and terminates TLS.
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [profile.release]
 # Measured on the aarch64 edge against the request path, 4t/100c, three runs per

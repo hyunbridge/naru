@@ -4,15 +4,15 @@
 //! returns a body — it never sees a connection. Adding HTTP/3 means adding a
 //! listener, not a second copy of this logic.
 
-use crate::request::{normalize, Request, RequestLimits};
+use crate::request::{Request, RequestLimits, normalize};
 use crate::route::RouteStore;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::header;
-use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub type ResponseBody = BoxBody<Bytes, std::io::Error>;
@@ -154,7 +154,6 @@ impl Engine {
                     .header(header::CACHE_CONTROL, "no-store")
                     .header(header::CONTENT_LENGTH, body.len().to_string())
                     .header(header::SERVER, SERVER_TOKEN)
-                    .header(header::DATE, http_date(now()))
                     .body(if head { empty() } else { full(body) })
                     .unwrap_or_else(|_| status_response(500))
             }
@@ -348,7 +347,6 @@ fn relay(
     });
     builder
         .header(header::SERVER, SERVER_TOKEN)
-        .header(header::DATE, http_date(now()))
         .header("via", "1.1 naru")
         .body(BodyExt::boxed(StreamBody::new(stream)))
         .unwrap_or_else(|_| status_response(502))
@@ -366,7 +364,6 @@ fn https_redirect(request: &Request) -> http::Response<ResponseBody> {
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_LENGTH, "0")
         .header(header::SERVER, SERVER_TOKEN)
-        .header(header::DATE, http_date(now()))
         .body(empty())
         .unwrap()
 }
@@ -385,7 +382,6 @@ pub fn status_response(status: u16) -> http::Response<ResponseBody> {
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_LENGTH, "0")
         .header(header::SERVER, SERVER_TOKEN)
-        .header(header::DATE, http_date(now()))
         .body(empty())
         .unwrap_or_else(|_| {
             http::Response::builder()
@@ -421,7 +417,9 @@ fn full(bytes: Vec<u8>) -> ResponseBody {
         .boxed()
 }
 
-fn now() -> u64 {
+/// Unix seconds. The one copy: five modules had grown their own, three of them
+/// panicking on a pre-epoch clock where this saturates.
+pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -429,6 +427,12 @@ fn now() -> u64 {
 }
 
 /// RFC 9110 IMF-fixdate, computed without a calendar dependency.
+///
+/// Only HTTP/3 calls this. hyper sets `Date` on every response it encodes, from
+/// a thread-local it refreshes once a second — but only when the response does
+/// not already carry one, so setting it here meant every h1 and h2 response
+/// redid this calendar arithmetic and hyper's cache was never reached. `h3` has
+/// no equivalent, which is the one place left that has to compute it.
 pub fn http_date(secs: u64) -> String {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = [

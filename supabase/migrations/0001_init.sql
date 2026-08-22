@@ -159,7 +159,6 @@ create table leases (
 -- base64 HPKE output. There is deliberately no column for a plaintext key.
 create table acme_accounts (
   directory text primary key,
-  account_url text,
   encrypted_keys jsonb not null default '[]'::jsonb,
   updated_at timestamptz not null default now()
 );
@@ -170,7 +169,7 @@ create table acme_orders (
   host text not null,
   order_url text,
   status text not null default 'PENDING'
-    check (status in ('PENDING', 'FINALIZING', 'VALID', 'FAILED')),
+    check (status in ('PENDING', 'ISSUING', 'VALID', 'FAILED')),
   encrypted_keys jsonb not null default '[]'::jsonb,
   certificate text,
   not_after bigint,
@@ -197,13 +196,6 @@ create table acme_challenges (
   primary key (host, token)
 );
 create index acme_challenges_alpn_idx on acme_challenges(kind, status, expires_at);
-
-create table cert_validations (
-  order_id uuid not null references acme_orders(id) on delete cascade,
-  edge_id text not null references edges(id) on delete cascade,
-  validated_at timestamptz not null default now(),
-  primary key (order_id, edge_id)
-);
 
 -- Each order for a host gets the next generation, so "the newest order" is
 -- well defined even when two are created in the same instant.
@@ -345,14 +337,6 @@ begin
   where id = edge;
 end $$;
 
--- How long an edge may go without checking in before the fleet stops waiting on
--- it. Deliberately generous: one issuance pass can run for a while against a
--- slow CA, and this is stamped once per tick, so a tight window would call a
--- busy edge dead. Waiting too long costs only a later activation, against the
--- thirty days of slack the renewal window leaves.
-create function naru_edge_liveness_window() returns interval
-language sql immutable set search_path = pg_temp as $$ select interval '5 minutes' $$;
-
 create function naru_edge_heartbeat() returns void
 language plpgsql security definer set search_path = public, auth, pg_temp as $$
 declare edge text;
@@ -378,34 +362,15 @@ begin
   order by e.id;
 end $$;
 
--- The edges serving the site that owns `p_host`. Activation waits for these.
-create function naru_edge_public_keys_for_host(p_host text)
-returns table (edge_id text, public_key text)
-language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
-begin
-  perform naru_require_edge();
-  return query
-  select distinct e.id, encode(e.public_key, 'base64')
-  from edges e
-  join site_edges se on se.edge_id = e.id
-  join domains d on d.site_id = se.site_id
-  where e.active and e.last_seen_at > now() - naru_edge_liveness_window()
-    and d.host = p_host
-  order by e.id;
-end $$;
-
 -- Who a *certificate* key is sealed to: the edges assigned to the host and
 -- active, without the liveness filter.
 --
--- This is the third set, and all three differ on purpose. `public_keys` is the
--- whole fleet, which is right for the ACME account key because every edge needs
--- it to lead issuance. `public_keys_for_host` adds liveness, which is right for
--- activation because a node that is not running cannot serve what it is being
--- waited on to agree about. Neither is right here: sealing a tenant's key to
--- edges that do not serve that tenant means one compromised edge holds every
--- tenant's key, and applying liveness would drop a briefly quiet edge from the
--- recipient list, which cannot be undone — re-sealing requires already being
--- able to decrypt.
+-- The two sets differ on purpose. `public_keys` is the whole fleet, which is
+-- right for the ACME account key because every edge needs it to lead issuance.
+-- It is not right here: sealing a tenant's key to edges that do not serve that
+-- tenant means one compromised edge holds every tenant's key. Liveness is not
+-- applied to either, because dropping a briefly quiet edge from a recipient
+-- list cannot be undone — re-sealing requires already being able to decrypt.
 create function naru_edge_cert_recipients(p_host text)
 returns table (edge_id text, public_key text)
 language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
@@ -532,23 +497,22 @@ language plpgsql stable security definer set search_path = public, auth, pg_temp
 declare result jsonb;
 begin
   perform naru_require_edge();
-  select jsonb_build_object('directory', a.directory, 'account_url', a.account_url,
+  select jsonb_build_object('directory', a.directory,
     'encrypted_keys', a.encrypted_keys)
   into result from acme_accounts a where a.directory = p_directory;
   return result;
 end $$;
 
 create function naru_edge_save_account(
-  p_directory text, p_account_url text, p_encrypted_keys jsonb
+  p_directory text, p_encrypted_keys jsonb
 ) returns void
 language plpgsql security definer set search_path = public, auth, pg_temp as $$
 begin
   perform naru_require_issuance_lease();
-  insert into acme_accounts (directory, account_url, encrypted_keys)
-  values (p_directory, p_account_url, coalesce(p_encrypted_keys, '[]'::jsonb))
+  insert into acme_accounts (directory, encrypted_keys)
+  values (p_directory, coalesce(p_encrypted_keys, '[]'::jsonb))
   on conflict (directory) do update
-    set account_url = excluded.account_url,
-        encrypted_keys = excluded.encrypted_keys,
+    set encrypted_keys = excluded.encrypted_keys,
         updated_at = now();
 end $$;
 
@@ -660,28 +624,6 @@ begin
   order by c.host, c.token;
 end $$;
 
--- An edge votes only for itself: it is asserting that it holds and validated
--- the certificate, and the other edges act on that.
-create function naru_edge_record_cert_validated(p_order_id text, p_edge_id text) returns void
-language plpgsql security definer set search_path = public, auth, pg_temp as $$
-declare edge text;
-begin
-  edge := naru_require_edge();
-  if edge <> p_edge_id then
-    raise exception 'an edge may only record its own validation' using errcode = '42501';
-  end if;
-  insert into cert_validations (order_id, edge_id) values (p_order_id::uuid, edge)
-  on conflict do nothing;
-end $$;
-
-create function naru_edge_cert_validations(p_order_id text) returns setof text
-language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
-begin
-  perform naru_require_edge();
-  return query
-  select v.edge_id from cert_validations v where v.order_id = p_order_id::uuid order by v.edge_id;
-end $$;
-
 -- ---------------------------------------------------------------------------
 -- Administration
 -- ---------------------------------------------------------------------------
@@ -694,14 +636,9 @@ end $$;
 -- none of which requires reading the thing itself. Without this the only place
 -- that answer existed was the management listener, on a private port, which is
 -- to say nowhere a person could look.
---
--- `expected` counts the edges activation is actually waiting for: assigned,
--- active, and recently seen. A `validated` short of it is a renewal in progress
--- or an edge that has gone quiet.
 create function naru_admin_certificates()
 returns table (
-  host text, status text, not_after bigint, error text, retry_at bigint,
-  certificate_generation bigint, validated integer, expected integer
+  host text, status text, not_after bigint, error text, retry_at bigint
 )
 language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
 begin
@@ -709,14 +646,10 @@ begin
     raise exception 'caller is not an administrator' using errcode = '42501';
   end if;
   return query
-  select d.host, o.status, o.not_after, o.error, o.retry_at, o.certificate_generation,
-         (select count(*) from cert_validations v where v.order_id = o.id)::int,
-         (select count(*) from site_edges se join edges e on e.id = se.edge_id
-           where se.site_id = d.site_id and e.active
-             and e.last_seen_at > now() - naru_edge_liveness_window())::int
+  select d.host, o.status, o.not_after, o.error, o.retry_at
   from domains d
   left join lateral (
-    select ao.id, ao.status, ao.not_after, ao.error, ao.retry_at, ao.certificate_generation
+    select ao.id, ao.status, ao.not_after, ao.error, ao.retry_at
     from acme_orders ao where ao.host = d.host
     order by ao.certificate_generation desc limit 1
   ) o on true
@@ -739,7 +672,6 @@ alter table leases            enable row level security;
 alter table acme_accounts     enable row level security;
 alter table acme_orders       enable row level security;
 alter table acme_challenges   enable row level security;
-alter table cert_validations  enable row level security;
 
 create policy admin_all on sites      for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
 create policy admin_all on domains    for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
@@ -784,20 +716,17 @@ grant execute on function
   naru_edge_enroll(text, text),
   naru_edge_heartbeat(),
   naru_edge_public_keys(),
-  naru_edge_public_keys_for_host(text),
   naru_edge_cert_recipients(text),
   naru_edge_acme_hosts(),
   naru_edge_acquire_lease(text, text, bigint, bigint),
   naru_edge_renew_lease(text, text, bigint, bigint, bigint),
   naru_edge_load_account(text),
-  naru_edge_save_account(text, text, jsonb),
+  naru_edge_save_account(text, jsonb),
   naru_edge_create_order(text, text, text, text),
   naru_edge_load_order(text, text),
   naru_edge_update_order(text, text, text, jsonb, text, bigint, text, integer, bigint),
   naru_edge_upsert_challenge(text, text, text, text, text, text, bigint),
-  naru_edge_active_challenges(),
-  naru_edge_record_cert_validated(text, text),
-  naru_edge_cert_validations(text)
+  naru_edge_active_challenges()
 to naru_edge;
 
 -- What a person's session may call. `naru_is_admin` is granted because the

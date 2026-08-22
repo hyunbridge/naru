@@ -28,8 +28,8 @@ use config::Config;
 use control::Control;
 use route::RouteStore;
 use serve::Engine;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -207,7 +207,9 @@ async fn main() -> anyhow::Result<()> {
     // does, with no restart — the socket is not what waits on the CA.
     if !cfg.https_addr.is_empty() {
         if acme_store.is_none() {
-            warn!("NARU_HTTPS_ADDR is set but issuance is not configured; every handshake will be refused");
+            warn!(
+                "NARU_HTTPS_ADDR is set but issuance is not configured; every handshake will be refused"
+            );
         }
         let acceptor =
             tokio_rustls::TlsAcceptor::from(Arc::new(certs::server_config(Arc::clone(&resolver))));
@@ -327,7 +329,7 @@ fn install_panic_hook(metrics: Arc<serve::Metrics>) {
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         if let Ok(mut terminate) = signal(SignalKind::terminate()) {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}

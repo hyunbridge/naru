@@ -1,25 +1,19 @@
-//! Coordinated certificate activation.
+//! Installing an issued certificate on this edge.
 //!
-//! A newly issued certificate does not go live the moment it exists. Each edge
-//! must first decrypt its own sealed copy of the private key, validate the
-//! chain, and record that it did. Only once every edge serving that host has
-//! done so does any of them install it.
-//!
-//! Without that barrier, an active-active pair behind an L4 balancer would
-//! serve the new certificate from one node and the old one from the other,
-//! and a client would see whichever the balancer happened to pick.
+//! Each edge decrypts its own sealed copy of the private key, re-validates the
+//! chain, and installs it. It does not wait for its peers.
 
 use crate::acme::identity::Identity;
 use crate::acme::store::{AcmeOrder, AcmeStore};
 use crate::acme::{cert, secrets};
 use crate::certs::DynamicCertResolver;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 /// Owns the resolver and remembers which order is live per host, so repeating
-/// the activation pass costs nothing.
+/// the pass every tick costs nothing.
 pub struct Activator {
     resolver: Arc<DynamicCertResolver>,
     active: Mutex<HashMap<String, String>>,
@@ -37,7 +31,7 @@ impl Activator {
         self.active.lock().unwrap().get(host).cloned()
     }
 
-    /// For every host, activate the newest valid certificate that all edges hold.
+    /// For every host, install the newest valid certificate this edge can open.
     pub async fn activate_ready<S: AcmeStore + ?Sized>(
         &self,
         store: &S,
@@ -56,7 +50,7 @@ impl Activator {
             if self.active_order_for(host).as_deref() == Some(order.order_id.as_str()) {
                 continue;
             }
-            match self.try_activate(store, identity, &order, now).await {
+            match self.try_activate(identity, &order, now).await {
                 Ok(true) => {
                     self.active
                         .lock()
@@ -76,14 +70,8 @@ impl Activator {
         Ok(())
     }
 
-    /// Decrypt, validate, record — and install only once every edge has.
-    async fn try_activate<S: AcmeStore + ?Sized>(
-        &self,
-        store: &S,
-        identity: &Identity,
-        order: &AcmeOrder,
-        now: u64,
-    ) -> Result<bool> {
+    /// Decrypt, validate, install.
+    async fn try_activate(&self, identity: &Identity, order: &AcmeOrder, now: u64) -> Result<bool> {
         // The leader's host list covers the whole fleet, while a certificate
         // key is sealed only to the edges that serve its host. An order with no
         // copy addressed to this edge is another tenant's, not a failure.
@@ -104,18 +92,10 @@ impl Activator {
             .as_ref()
             .ok_or_else(|| anyhow!("order has no certificate"))?;
 
-        // Validate before recording: recording is a vote that this edge can
-        // serve the certificate, and the others act on that vote.
+        // A CA response is remote input, and this edge is about to serve it to
+        // every client that asks for the host. Re-validated here rather than
+        // trusted from whichever edge issued it.
         cert::validate_certificate(cert_pem, &order.host, now)?;
-
-        store
-            .record_cert_validated(&order.order_id, &identity.edge_id)
-            .await?;
-        let validated = store.cert_validations(&order.order_id).await?.len();
-        let serving = store.edge_public_keys_for_host(&order.host).await?.len();
-        if serving == 0 || validated < serving {
-            return Ok(false);
-        }
 
         self.resolver
             .install_for_host(&order.host, cert_pem, &key_pem)?;
@@ -123,7 +103,7 @@ impl Activator {
             host = %order.host,
             order = %order.order_id,
             certificate_generation = order.certificate_generation,
-            "certificate activated"
+            "certificate installed"
         );
         Ok(true)
     }
@@ -134,6 +114,7 @@ mod tests {
     use super::*;
     use crate::acme::hpke;
     use crate::acme::store::{InMemoryStore, RecipientCipher};
+    use crate::serve::now;
     use rcgen::{CertificateParams, KeyPair};
 
     fn identity(edge_id: &str) -> Identity {
@@ -143,13 +124,6 @@ mod tests {
             private_key,
             public_key,
         }
-    }
-
-    fn now() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
     }
 
     /// A self-signed certificate for `host`, with its key sealed to each edge.
@@ -208,8 +182,9 @@ mod tests {
         }
     }
 
+    /// Installation is independent of peer progress.
     #[tokio::test]
-    async fn a_certificate_goes_live_only_after_every_edge_holds_it() {
+    async fn an_edge_installs_without_waiting_for_its_peers() {
         let store = InMemoryStore::new();
         let a = identity("edge-a");
         let b = identity("edge-b");
@@ -222,40 +197,37 @@ mod tests {
 
         let hosts = vec!["example.com".to_string()];
         let resolver_a = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
-        let resolver_b = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
         let act_a = Activator::new(Arc::clone(&resolver_a));
-        let act_b = Activator::new(Arc::clone(&resolver_b));
 
         act_a
             .activate_ready(&store, &a, "dir", &hosts, now())
             .await
             .unwrap();
         assert!(
-            !resolver_a.has_any(),
-            "one edge alone must not switch: its peer would still serve the old certificate"
+            resolver_a.has_any(),
+            "edge-b has not looked at this order yet, and that is not edge-a's problem"
         );
-
-        act_b
-            .activate_ready(&store, &b, "dir", &hosts, now())
-            .await
-            .unwrap();
-        assert!(resolver_b.has_any());
-        // The first edge installs on its next pass, now that the vote is complete.
-        act_a
-            .activate_ready(&store, &a, "dir", &hosts, now())
-            .await
-            .unwrap();
-        assert!(resolver_a.has_any());
         assert_eq!(
             act_a.active_order_for("example.com").as_deref(),
             Some("order-1")
         );
+
+        // And edge-b gets there on its own pass, from its own sealed copy.
+        let resolver_b = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
+        Activator::new(Arc::clone(&resolver_b))
+            .activate_ready(&store, &b, "dir", &hosts, now())
+            .await
+            .unwrap();
+        assert!(resolver_b.has_any());
     }
 
+    /// An order sealed to someone else is another tenant's, not a failure — the
+    /// leader's host list covers the whole fleet.
     #[tokio::test]
-    async fn a_single_edge_activates_immediately() {
+    async fn an_order_this_edge_holds_no_copy_of_is_skipped() {
         let store = InMemoryStore::new();
         let a = identity("edge-a");
+        let stranger = identity("edge-stranger");
         store.enroll_edge("edge-a", &a.public_key).await.unwrap();
         store
             .create_order(&valid_order("example.com", &[&a]))
@@ -263,12 +235,11 @@ mod tests {
             .unwrap();
 
         let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
-        let activator = Activator::new(Arc::clone(&resolver));
-        activator
-            .activate_ready(&store, &a, "dir", &["example.com".to_string()], now())
+        Activator::new(Arc::clone(&resolver))
+            .activate_ready(&store, &stranger, "dir", &["example.com".into()], now())
             .await
-            .unwrap();
-        assert!(resolver.has_any());
+            .expect("an order addressed to someone else is not an error");
+        assert!(!resolver.has_any());
     }
 
     /// Validation reads the certificate itself, not what the order claims about

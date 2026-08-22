@@ -14,7 +14,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{Semaphore, watch};
 
 /// HTTP/2 keep-alive probing, so a peer that vanishes without a FIN releases
 /// its connection slot instead of holding it until the process restarts.
@@ -255,7 +255,14 @@ async fn serve_h3_request(
     let response = engine
         .handle_secure(parts, body, peer, sni.as_deref())
         .await;
-    let (parts, mut body) = response.into_parts();
+    let (mut parts, mut body) = response.into_parts();
+    // hyper stamps `Date` on everything it encodes; h3 does not, so this is the
+    // one transport that still has to say it.
+    parts.headers.insert(
+        http::header::DATE,
+        http::HeaderValue::from_str(&crate::serve::http_date(crate::serve::now()))
+            .expect("an IMF-fixdate is a valid header value"),
+    );
     send.send_response(http::Response::from_parts(parts, ()))
         .await?;
     while let Some(frame) = body.frame().await {
@@ -412,8 +419,10 @@ mod tests {
             crate::acme::ChallengeAnswers::new(),
         );
         let resolver = crate::certs::DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
-        let rcgen::CertifiedKey { cert, key_pair } =
-            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let rcgen::CertifiedKey {
+            cert,
+            signing_key: key_pair,
+        } = rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
         let cert_pem = cert.pem();
         resolver
             .install_for_host("example.test", &cert_pem, &key_pair.serialize_pem())
@@ -512,6 +521,14 @@ mod tests {
                 !response.contains("Connection: close"),
                 "unexpected: {response}"
             );
+            // naru stopped stamping `Date` itself so hyper's once-a-second
+            // cache is actually reached. That only holds while hyper keeps
+            // doing it: if `auto_date_header` ever defaults off, every response
+            // silently loses a header RFC 9110 requires.
+            assert!(
+                response.to_ascii_lowercase().contains("\r\ndate: "),
+                "hyper must supply the date header: {response}"
+            );
         }
 
         let _ = tx.send(true);
@@ -538,8 +555,10 @@ mod tests {
             crate::acme::ChallengeAnswers::new(),
         );
         let resolver = crate::certs::DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
-        let rcgen::CertifiedKey { cert, key_pair } =
-            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let rcgen::CertifiedKey {
+            cert,
+            signing_key: key_pair,
+        } = rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
         let cert_pem = cert.pem();
         resolver
             .install_for_host("example.test", &cert_pem, &key_pair.serialize_pem())

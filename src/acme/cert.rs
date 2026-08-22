@@ -5,10 +5,10 @@
 //! remote input, and installing an unvalidated chain would take a host offline
 //! more thoroughly than not issuing at all.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rcgen::{CertificateParams, KeyPair};
-use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 /// Tolerance applied to a certificate's start of validity.
@@ -75,13 +75,10 @@ fn csr_params(domains: &[String]) -> Result<CertificateParams> {
 /// Validate a PEM chain: every link signs the next, the leaf covers
 /// `expected_host`, and it is inside its validity window.
 pub fn validate_certificate(cert_pem: &str, expected_host: &str, now: u64) -> Result<CertInfo> {
-    validate_chain_links(cert_pem)?;
-    let leaf = leaf_pem(cert_pem)?;
-    let (_, pem) =
-        x509_parser::pem::parse_x509_pem(leaf.as_bytes()).map_err(|e| anyhow!("parse pem: {e}"))?;
-    let cert = X509Certificate::from_der(&pem.contents)
-        .map_err(|e| anyhow!("parse x509: {e}"))?
-        .1;
+    let chain = chain_der(cert_pem)?;
+    validate_chain_links(&chain)?;
+    let (_, cert) =
+        X509Certificate::from_der(chain[0].as_ref()).map_err(|e| anyhow!("parse x509: {e}"))?;
 
     let not_before = cert.validity().not_before.timestamp().max(0) as u64;
     let not_after = cert.validity().not_after.timestamp().max(0) as u64;
@@ -103,13 +100,18 @@ pub fn validate_certificate(cert_pem: &str, expected_host: &str, now: u64) -> Re
     Ok(CertInfo { not_after, sans })
 }
 
-fn validate_chain_links(cert_pem: &str) -> Result<()> {
+/// Parse the chain once as DER, leaf first.
+fn chain_der(cert_pem: &str) -> Result<Vec<CertificateDer<'static>>> {
     let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("parse certificate chain")?;
     if chain.is_empty() {
         return Err(anyhow!("empty certificate chain"));
     }
+    Ok(chain)
+}
+
+fn validate_chain_links(chain: &[CertificateDer<'static>]) -> Result<()> {
     for pair in chain.windows(2) {
         let (_, child) = X509Certificate::from_der(pair[0].as_ref())
             .map_err(|e| anyhow!("parse child certificate: {e}"))?;
@@ -125,27 +127,13 @@ fn validate_chain_links(cert_pem: &str) -> Result<()> {
     Ok(())
 }
 
-fn leaf_pem(cert_pem: &str) -> Result<String> {
-    let start = cert_pem
-        .find("-----BEGIN CERTIFICATE-----")
-        .ok_or_else(|| anyhow!("no certificate in chain"))?;
-    let end = cert_pem[start..]
-        .find("-----END CERTIFICATE-----")
-        .ok_or_else(|| anyhow!("unterminated certificate"))?
-        + start
-        + "-----END CERTIFICATE-----".len();
-    Ok(cert_pem[start..end].to_string())
-}
-
 /// The DNS names a certificate covers, from the leaf's subject alternative
 /// names. What a certificate speaks for is the certificate's own statement, so
 /// it is read from there rather than configured alongside it.
 pub fn subject_alt_names_of(cert_pem: &str) -> Result<Vec<String>> {
-    let leaf = leaf_pem(cert_pem)?;
-    let (_, pem) =
-        x509_parser::pem::parse_x509_pem(leaf.as_bytes()).map_err(|e| anyhow!("parse pem: {e}"))?;
+    let chain = chain_der(cert_pem)?;
     let (_, cert) =
-        X509Certificate::from_der(&pem.contents).map_err(|e| anyhow!("parse x509: {e}"))?;
+        X509Certificate::from_der(chain[0].as_ref()).map_err(|e| anyhow!("parse x509: {e}"))?;
     subject_alt_names(&cert)
 }
 
@@ -171,10 +159,10 @@ fn host_matches(san: &str, host: &str) -> bool {
     if san == host {
         return true;
     }
-    if let Some(suffix) = san.strip_prefix("*.") {
-        if let Some((first, rest)) = host.split_once('.') {
-            return !first.is_empty() && rest == suffix;
-        }
+    if let Some(suffix) = san.strip_prefix("*.")
+        && let Some((first, rest)) = host.split_once('.')
+    {
+        return !first.is_empty() && rest == suffix;
     }
     false
 }
@@ -182,6 +170,7 @@ fn host_matches(san: &str, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::now;
 
     fn self_signed(names: Vec<String>) -> String {
         let key = KeyPair::generate().unwrap();
@@ -190,13 +179,6 @@ mod tests {
             .self_signed(&key)
             .unwrap()
             .pem()
-    }
-
-    fn now() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
     }
 
     #[test]

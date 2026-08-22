@@ -5,6 +5,7 @@
 //! authoritative. An edge that is compromised can reach exactly what its role
 //! is allowed to reach and no more.
 
+use crate::serve::now;
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -117,7 +118,7 @@ impl Client {
         let path = format!("/rest/v1/rpc/{function}");
         let session = self.ensure_session().await?;
         let response = self.post(&path, args, &session.access_token).await?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if stale_session(response.status()) {
             let refreshed = self.refresh_and_store().await?;
             let retry = self.post(&path, args, &refreshed.access_token).await?;
             return decode(retry).await;
@@ -230,6 +231,14 @@ impl Client {
     }
 }
 
+/// Whether a refusal is worth one fresh sign-in before believing it.
+///
+/// PostgREST uses 401 for an unverifiable token and 403 when a valid token has a
+/// stale role. Retry either once; a genuine authorization failure remains 403.
+fn stale_session(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
+}
+
 async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     let status = response.status();
     let max = if status.is_success() {
@@ -278,7 +287,8 @@ pub fn base_url_is_acceptable(value: &str) -> bool {
 }
 
 fn validate_base_url(value: &str) -> Result<String> {
-    let url = reqwest::Url::parse(value).map_err(|_| Error::BadUrl(value.to_string()))?;
+    let bad = || Error::BadUrl(value.to_string());
+    let url = crate::canonical::parse_origin(value).ok_or_else(bad)?;
     let loopback = url.host_str().is_some_and(|host| {
         host.eq_ignore_ascii_case("localhost")
             || host
@@ -286,14 +296,11 @@ fn validate_base_url(value: &str) -> Result<String> {
                 .is_ok_and(|address| address.is_loopback())
     });
     if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
+        // Unlike an upstream, the control plane is an origin and nothing below
+        // it: every path this client builds is appended to it.
         || (url.path() != "/" && !url.path().is_empty())
-        || url.query().is_some()
-        || url.fragment().is_some()
     {
-        return Err(Error::BadUrl(value.to_string()));
+        return Err(bad());
     }
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
@@ -325,13 +332,6 @@ fn atomic_private_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +359,74 @@ mod tests {
         .await
         .expect("an unreachable control plane must not stop the edge from starting");
         assert!(client.session.lock().await.access_token.is_empty());
+    }
+
+    /// A control plane that refuses the first RPC with 403 — the shape
+    /// PostgREST gives a token whose role holds no EXECUTE — and accepts the
+    /// retry. Returns its base URL and the number of RPC calls it saw.
+    async fn stub_refusing_once() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(read) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                    let (status, body) = if request.contains("/auth/v1/token") {
+                        (
+                            200,
+                            r#"{"access_token":"t","refresh_token":"r","expires_in":3600}"#,
+                        )
+                    } else if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (403, r#"{"code":"42501","message":"permission denied"}"#)
+                    } else {
+                        (200, "null")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (base, calls)
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_rpc_is_retried_with_a_fresh_session() {
+        let (url, calls) = stub_refusing_once().await;
+        let client = Client::connect(Config {
+            url,
+            publishable_key: "key".into(),
+            email: Some("edge@naru.test".into()),
+            password: Some("pw".into()),
+            session_path: None,
+        })
+        .await
+        .unwrap();
+
+        let value: serde_json::Value = client
+            .rpc("naru_edge_routes", &serde_json::json!({}))
+            .await
+            .expect("a 403 must cost one fresh sign-in, not an hour of silence");
+        assert!(value.is_null());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "exactly one retry: the refusal, then the call that succeeded"
+        );
     }
 
     #[test]

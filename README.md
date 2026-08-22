@@ -96,14 +96,19 @@ unsupported case. RFC 8555 needs only one challenge completed per authorization,
 so naru answers whichever the CA offers first in that order. DNS-01 is deliberately absent: it needs credentials for
 the customer's zone, which an edge has no business holding.
 
-**Activation is unanimous, among edges that are there.** A certificate goes
-live only once every edge serving that host has decrypted and validated it —
-otherwise the fleet would disagree about which certificate is current and a
-client would get whichever node it landed on. Each edge stamps a heartbeat as it
-runs, and one that has gone quiet is dropped from the count rather than waited
-on: a node that is not running cannot serve the certificate it is being waited
-on to agree about, and waiting anyway stalls every renewal in the fleet behind
-one dead machine.
+**Each edge installs on its own.** An edge decrypts its own sealed copy of the
+key, re-validates the chain, and installs it on its next pass. It does not wait
+for its peers, so for a few seconds after a renewal two edges may serve two
+different certificates for one host — both valid, both covering the host, both
+chaining to the same CA. A client is answered correctly whichever it reaches.
+
+That window used to be closed by a vote: every edge recorded that it held the
+certificate and none of them installed until all of them had. The property was
+cosmetic and the price was not. One lagging edge held up the whole fleet's
+renewals, and the quorum compared vote *counts* against serving-edge counts —
+so reassigning a host from one edge to another let a certificate go live on an
+edge whose replacement had never validated it, which is the exact failure the
+vote existed to prevent.
 
 The leader periodically re-seals secrets for the current recipient set, which
 is how a rebuilt edge starts serving without anything being re-issued. Where it
@@ -111,7 +116,8 @@ cannot — a certificate key it holds no copy of, which is any host it does not
 serve itself — it re-issues instead. Nothing else would work: re-sealing needs
 a decryptable copy, and every edge holding one is already a recipient. The
 alternative was leaving a new edge unable to serve until that certificate
-happened to renew, with activation waiting on a vote that would never come.
+happened to renew — up to the whole renewal window with a node in rotation that
+cannot answer for the host.
 
 ## Layout
 
@@ -138,7 +144,7 @@ src/
     ca.rs        the CA seam over instant-acme, and challenge answers
     cert.rs      CSRs and chain validation
     issue.rs     the resumable issuance state machine
-    activate.rs  unanimous activation into the resolver
+    activate.rs  opening this edge's sealed copy into the resolver
 
 supabase/migrations/   the control-plane schema
 web/                   the administrator's console: sites, routes, edges,
@@ -257,20 +263,20 @@ own email domain is a readable convention, not the boundary.
    the public half, and starts stamping a heartbeat. No key material is handed
    to it, then or ever.
 5. Within one re-seal interval the leader either seals each assigned host's
-   certificate key to it or re-issues that certificate; activation then waits
-   for its vote too.
+   certificate key to it or re-issues that certificate. The new edge installs
+   it on its own next pass.
 
 **Removing one:**
 
 1. Clear `active` in the console. This bites on the edge's next call rather
    than at its next token refresh — `naru_current_edge` reads the column every
-   time — and it drops the edge from both recipient sets and from the count
-   activation waits for. There is no token to revoke.
+   time — and it drops the edge from the recipient set for those hosts' keys.
+   There is no token to revoke.
 2. Stop the process, and delete the session file and the identity key from the
    machine.
 3. Delete the row, then the auth user, in that order: `edges.auth_user_id` is
    `on delete restrict`, which is what stops an account disappearing out from
-   under a live edge. Deleting the row cascades its site assignments and votes.
+   under a live edge. Deleting the row cascades its site assignments.
 
 What that does not do is take back the certificate keys the edge already held.
 It had them in memory while it ran, and nothing in a control plane can reach
@@ -357,15 +363,24 @@ cargo clippy --all-targets
 
 The migration has been applied to PostgreSQL 15 and its contract checked: who
 may call what, lease exclusivity and fencing, the issuance lease guarding every
-ACME write, order generations, challenge visibility, and the per-host edge set
-that gates activation.
+ACME write, order generations, challenge visibility, and the per-host recipient
+set a certificate key is sealed to.
 
 One edge has run the whole path against Let's Encrypt staging on a public
-address — account registration, HTTP-01 over port 80, issuance, activation, and
-a restart that resumed from the stored order instead of spending a new one —
-serving HTTP/2 over a post-quantum key exchange with HSTS and the route's
+address — account registration, HTTP-01 over port 80, issuance, and installation
+— serving HTTP/2 over a post-quantum key exchange with HSTS and the route's
 response headers, refusing a handshake for an unknown name, and answering 421
 when the request's host disagreed with the one in the handshake.
+
+Resumption was exercised there too, against real orders rather than a test CA.
+An order the CA had already finalized was picked up from its stored URL and its
+certificate collected without a new order being spent; a stored URL naming an
+order that no longer exists was answered with `No order for ID …`, and the edge
+ordered again rather than retrying a dead order forever. The third case — an
+order the CA has marked invalid — is covered against Pebble only, because
+producing one at a real CA means deliberately failing a validation and spending
+that account's failed-validation budget to prove a branch the same `match`
+already covers.
 
 One crypto implementation is in the tree. Building needs a C toolchain (cmake
 and a C compiler) for `aws-lc-sys`.

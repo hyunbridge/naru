@@ -9,8 +9,8 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -105,6 +105,8 @@ fn render(health: &Health) -> String {
         "# HELP naru_requests_total Requests answered by this edge.\n\
          # TYPE naru_requests_total counter\n\
          naru_requests_total {}\n\
+         # HELP naru_responses_total Responses by status class.\n\
+         # TYPE naru_responses_total counter\n\
          naru_responses_total{{class=\"2xx\"}} {}\n\
          naru_responses_total{{class=\"3xx\"}} {}\n\
          naru_responses_total{{class=\"4xx\"}} {}\n\
@@ -124,7 +126,11 @@ fn render(health: &Health) -> String {
          # HELP naru_hosts Hosts in the current routing table.\n\
          # TYPE naru_hosts gauge\n\
          naru_hosts {}\n\
+         # HELP naru_routes Routes in the current routing table.\n\
+         # TYPE naru_routes gauge\n\
          naru_routes {}\n\
+         # HELP naru_ready Whether this edge has a routing table to serve.\n\
+         # TYPE naru_ready gauge\n\
          naru_ready {}\n\
          # HELP naru_last_route_sync_seconds When the routing table last loaded. Zero until it has.\n\
          # TYPE naru_last_route_sync_seconds gauge\n\
@@ -144,7 +150,11 @@ fn render(health: &Health) -> String {
         m.acme_issuance_failures.load(Ordering::Relaxed),
         table.host_count(),
         table.route_count(),
-        if health.ready.load(Ordering::SeqCst) { 1 } else { 0 },
+        if health.ready.load(Ordering::SeqCst) {
+            1
+        } else {
+            0
+        },
         m.last_route_sync.load(Ordering::Relaxed),
         certificates.len(),
         expiry,
@@ -186,8 +196,6 @@ mod tests {
         assert!(body.contains("naru_ready 1"));
     }
 
-    /// Renewal failing quietly is the worst outcome this system has, and it is
-    /// only visible if the expiry of what is actually being served is exported.
     #[test]
     fn expiry_is_reported_for_each_served_certificate() {
         let health = Health {
@@ -198,8 +206,10 @@ mod tests {
         };
         assert!(render(&health).contains("naru_certificates 0"));
 
-        let rcgen::CertifiedKey { cert, key_pair } =
-            rcgen::generate_simple_self_signed(vec!["a.example".to_owned()]).unwrap();
+        let rcgen::CertifiedKey {
+            cert,
+            signing_key: key_pair,
+        } = rcgen::generate_simple_self_signed(vec!["a.example".to_owned()]).unwrap();
         health
             .resolver
             .install_for_host("a.example", &cert.pem(), &key_pair.serialize_pem())
@@ -225,5 +235,44 @@ mod tests {
     #[test]
     fn a_quote_in_a_host_cannot_corrupt_the_exposition() {
         assert_eq!(label(r#"a"b\c"#), r#"a\"b\\c"#);
+    }
+
+    /// Prometheus samples must declare their type.
+    #[test]
+    fn every_exposed_metric_declares_its_type() {
+        let health = Health {
+            ready: Arc::new(AtomicBool::new(true)),
+            routes: Arc::new(RouteStore::new()),
+            metrics: Arc::new(Metrics::default()),
+            resolver: crate::certs::DynamicCertResolver::new(crate::acme::ChallengeAnswers::new()),
+        };
+        let rcgen::CertifiedKey {
+            cert,
+            signing_key: key_pair,
+        } = rcgen::generate_simple_self_signed(vec!["a.example".to_owned()]).unwrap();
+        health
+            .resolver
+            .install_for_host("a.example", &cert.pem(), &key_pair.serialize_pem())
+            .unwrap();
+
+        let body = render(&health);
+        let typed: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect();
+        for line in body.lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let name = line
+                .split(['{', ' '])
+                .next()
+                .expect("a sample line names a metric");
+            assert!(
+                typed.contains(&name),
+                "{name} is exposed with no `# TYPE`; every sample needs one"
+            );
+        }
     }
 }
