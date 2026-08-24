@@ -27,11 +27,34 @@ RUN rustup toolchain install
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+
+# Which machine this binary is allowed to assume it is running on.
+#
+# Empty is the x86-64 baseline: it runs anywhere, and it reaches for none of
+# what a current CPU has. Naming the CPU is worth about 2.4% of the work in a
+# proxied request, measured on the edges this was built for — AMD EPYC 7551,
+# where the baseline build was leaving AVX2, BMI2, ADX and SHA-NI on the table.
+#
+# The cost is that the image stops being portable: a binary built for `znver1`
+# will not start on a machine without those instructions, it will die on one.
+# So the default stays generic and the tuned image is something an operator
+# asks for by name, for a fleet they know:
+#
+#   docker build -t naru:latest .
+#   docker build --build-arg TARGET_CPU=znver1 -t naru:znver1 .
+#
+# The other half of the build tuning — profile-guided optimization, worth an
+# order more than this — is deliberately not here. It needs a first binary run
+# against real traffic before the second can be compiled, which is a pipeline
+# and not a Dockerfile. README.md has the recipe.
+ARG TARGET_CPU=
+
 # `--locked` because an image built from a lockfile it resolved itself is not
 # the tree anyone tested. The binary is copied out inside the same step: the
 # target directory is a cache mount and does not survive it.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
+    RUSTFLAGS="${TARGET_CPU:+-C target-cpu=$TARGET_CPU}" \
     cargo build --release --locked \
     && cp target/release/naru /naru
 

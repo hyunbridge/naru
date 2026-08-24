@@ -119,11 +119,27 @@ alternative was leaving a new edge unable to serve until that certificate
 happened to renew — up to the whole renewal window with a node in rotation that
 cannot answer for the host.
 
+## The canonicalization contract with the origin
+
+naru decides where a request goes from its canonical path; a static origin like
+haein decides which asset it is from the same path. Both canonicalize, each
+with its own copy of the rules, so they can only agree by construction if
+something checks. `canonical-vectors.json` is that something: byte-identical
+here and in haein, compiled into both test suites, with the SHA-256 pinned on
+each side so a one-sided edit fails a test rather than drifting.
+
+`proxy.rs` rewrites every `%` in the forwarded path as `%25` so the origin's own
+decode pass lands back on the string naru decided on. That only works while a
+canonical path is a fixed point of the round trip; when it stops being one, the
+re-encoding is no longer a no-op but a rewrite. The suite asserts it over every
+vector.
+
 ## Layout
 
 ```
 src/
-  main.rs        wiring: config, listeners, sync loop, ACME loop, drain
+  main.rs        wiring: config, listeners, sync loop, ACME loop, drain;
+                 `now` and `chain`, the two crate-wide three-liners
   config.rs      environment configuration; production defaults fail closed
   canonical.rs   host and path canonicalization
   request.rs     the transport-independent normalized request
@@ -133,6 +149,7 @@ src/
   certs.rs       runtime-swappable certificate resolution
   proxy.rs       upstream forwarding and the SSRF guard
   serve.rs       dispatch: normalized request in, response out
+  metrics.rs     counters; everything writes, only mgmt.rs reads
   listen.rs      HTTP/1.1 and HTTP/2 acceptance, plaintext and TLS
   mgmt.rs        /livez /readyz /metrics
   acme/
@@ -146,7 +163,7 @@ src/
     issue.rs     the resumable issuance state machine
     activate.rs  opening this edge's sealed copy into the resolver
 
-supabase/migrations/   the control-plane schema
+contract/              captured control-plane RPC responses (see below)
 web/                   the administrator's console: sites, routes, edges,
                        certificate state. Static, talks to Supabase directly.
 ```
@@ -187,7 +204,48 @@ Ordering is the control plane's job, because "first match wins" is a policy
 decision and it belongs where the policy is edited. Rows that fail validation
 are skipped with a warning; one bad row never takes down the rest of the table.
 
-Upstreams must be `https://` origins with no credentials, query, or fragment.
+Upstreams must be origins with no credentials, query, or fragment, and
+`https://` unless the edge's own `NARU_INTERNAL_UPSTREAMS` lists that origin.
+
+## Internal upstreams
+
+An edge often has to reach something over a network its operator controls: a
+static worker on its own box, a cache on the same private subnet. Those speak
+`http://` on private addresses, which the forwarding guard refuses — plaintext
+to a *public* origin would silently downgrade a connection the client believes
+is protected end to end, and a public-looking name resolving to
+`169.254.169.254` is the SSRF an edge exists on the wrong side of.
+
+`NARU_INTERNAL_UPSTREAMS` names the exceptions, as origins written the way the
+control plane writes them:
+
+```
+NARU_INTERNAL_UPSTREAMS=http://haein:8080,https://10.0.0.5:6081
+```
+
+An upstream whose origin is on that list may be `http://`, may resolve to a
+private address, and is connected without the public-address filter. Everything
+else keeps the guard. A row naming an unlisted plaintext origin is skipped with
+a warning, like any other row the table cannot use.
+
+**It is configuration on the edge, not a column in the control plane.** That is
+the whole design, and it is not a matter of taste. The routing table is data an
+edge is handed; an edge already trusts it to say which *public* origin a host
+resolves to, and a control plane that has been taken over can abuse that to
+point a tenant's traffic somewhere else. A flag in the same table would extend
+that trust to "reach inside this edge's own network" — one row and a host that
+already has a certificate, and `https://example.com/x` reads the instance
+metadata service. Keeping the answer in the environment means the compromised
+control plane can name `169.254.169.254` all it likes and no edge connects to
+it. The cost is that adding an internal route is two places: the console, and
+the environment of each edge that should serve it.
+
+Both clients are built once at startup and the guarded one is never modified,
+because the filter lives in the connector: there is no way to disarm it for one
+request without disarming it for the pool. Redirects are not followed on either
+client, so a listed origin cannot bounce naru somewhere it would not connect to
+directly. What the list does not solve is rebinding — a name on it may resolve
+wherever its operator points it, so list only names you control.
 
 ## Response headers
 
@@ -211,6 +269,7 @@ explicit opt-out.
 | `NARU_MGMT_ADDR` | `127.0.0.1:9090` | private; never expose |
 | `NARU_WORKDIR` | `./data` | holds the identity key and the auth session |
 | `NARU_H3` | `false` | answer HTTP/3 on `NARU_HTTPS_ADDR` over UDP |
+| `NARU_INTERNAL_UPSTREAMS` | *empty* | origins reachable over the operator's own network |
 | `NARU_SUPABASE_URL` | — | must be `https://` in production |
 | `NARU_SUPABASE_PUBLISHABLE_KEY` | — | |
 | `NARU_AUTH_EMAIL` / `NARU_AUTH_PASSWORD` | — | machine identity; RLS applies |
@@ -339,6 +398,70 @@ therefore unreachable from outside the container. An orchestrator that probes
 over the network needs it moved to `0.0.0.0:9090`, and that port left
 unpublished. There is no `HEALTHCHECK` in the image: running one would mean
 adding a shell or a copy of curl, which is a larger surface than the check.
+
+## Building for a fleet you know
+
+`cargo build --release` produces a binary that runs anywhere x86-64 runs, which
+means it uses none of what the machine it will actually run on has. Two build
+options close most of the distance to nginx, and both were measured on the
+fleet they were chosen for — an OCI `E2.1.Micro`, AMD EPYC 7551, proxying to an
+origin on the next host, against nginx doing the same work on the same box:
+
+```
+                              instructions/req
+generic x86-64                         127,500
++ target-cpu=znver1                    124,400   -2.4%
++ profile-guided optimization          107,500  -13.5%
+nginx, as the distribution ships it    100,300
+```
+
+`target-cpu` is the free half. The edges have AVX2, BMI2, ADX and SHA-NI and a
+baseline build reaches for none of them:
+
+```
+RUSTFLAGS="-C target-cpu=znver1" cargo build --release
+```
+
+The binary then requires that machine's instruction set. If the fleet is not
+uniform, drop it rather than discovering the mismatch as `SIGILL`.
+
+The image takes the same choice as a build argument, so the portable one stays
+the default and the tuned one is asked for by name:
+
+```
+docker build -t naru:latest .                                   # x86-64 baseline
+docker build --build-arg TARGET_CPU=znver1 -t naru:znver1 .     # the edges
+```
+
+The other half is profile-guided optimization, and it is worth the ceremony:
+it is the largest single improvement any change to this codebase has produced,
+larger than replacing the HTTP client. It reorders the binary around the paths
+the traffic actually takes, which is why it costs 7% more instructions than
+nginx and still fewer cycles — the work per cycle goes up rather than the work
+going down.
+
+```
+# 1. an instrumented build
+RUSTFLAGS="-C target-cpu=znver1 -Cprofile-generate=/tmp/pgo" \
+  cargo build --release
+
+# 2. run it under traffic that looks like the traffic it will serve: proxied
+#    requests, some large bodies, some fresh handshakes, some 404s, some
+#    plaintext redirects. A profile of one path optimizes one path.
+
+# 3. merge, with the llvm-profdata of the toolchain that built it — a newer
+#    one writes a format the compiler rejects, and it only warns
+"$(rustc --print sysroot)/lib/rustlib/*/bin/llvm-profdata" \
+  merge -o naru.profdata /tmp/pgo
+
+# 4. rebuild
+RUSTFLAGS="-C target-cpu=znver1 -Cprofile-use=$PWD/naru.profdata" \
+  cargo build --release
+```
+
+Check step 3 landed: `-Cprofile-use` with an unreadable profile is a warning,
+not an error, and the build that follows is an ordinary one.
+
 
 ## Not here yet
 
