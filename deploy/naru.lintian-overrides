@@ -1,0 +1,2 @@
+# Releases are installed directly on owned edges, not uploaded to Debian.
+naru: initial-upload-closes-no-bugs [usr/share/doc/naru/changelog.Debian.gz:1]

@@ -1,0 +1,8 @@
+[
+  {
+    "kind": "http-01",
+    "host": "contract.example",
+    "token": "tok",
+    "response": "tok.key-authorization"
+  }
+]

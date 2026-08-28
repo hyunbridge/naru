@@ -1,0 +1,42 @@
+.TH NARU 8 "August 2026" "naru 0.1.0" "System Administration"
+.SH NAME
+naru \- run the multi-tenant TLS-terminating edge
+.SH SYNOPSIS
+.B naru
+.SH DESCRIPTION
+.B naru
+listens for public HTTP and HTTPS traffic, resolves each host and path from an
+in-memory routing table, terminates TLS, and forwards bounded requests to the
+selected upstream.
+.PP
+The process has no command-line options. Configuration is read from environment
+variables. The packaged systemd unit reads them from
+.IR /etc/naru/naru.env .
+.SH FILES
+.TP
+.I /etc/naru/naru.env
+Environment and credentials for the packaged systemd service. An example is
+installed at
+.IR /usr/share/doc/naru/examples/naru.env .
+.TP
+.I /var/lib/naru/identity.key
+The edge's persistent HPKE identity. It must be migrated during a rebuild
+rather than regenerated.
+.TP
+.I /var/lib/naru/auth-session.json
+The persistent Supabase authentication session.
+.SH SERVICE
+The package installs
+.BR naru.service (5)
+without enabling or starting it. After configuring the environment, start it
+with:
+.PP
+.nf
+systemctl enable --now naru
+.fi
+.PP
+Health and metrics endpoints are served on the address selected by
+.BR NARU_MGMT_ADDR .
+.SH SEE ALSO
+.BR systemctl (1),
+.BR systemd.service (5)

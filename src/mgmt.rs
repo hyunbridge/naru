@@ -3,8 +3,8 @@
 //! Bound to a private interface. It never serves tenant traffic and never
 //! exposes route targets or credentials — only liveness, readiness, and counts.
 
+use crate::metrics::Metrics;
 use crate::route::RouteStore;
-use crate::serve::Metrics;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -81,7 +81,7 @@ fn handle(health: &Health, path: &str) -> hyper::Response<Full<Bytes>> {
 /// Escape a Prometheus label value.
 ///
 /// Hosts are canonicalized before they are served, but these come back from the
-/// control plane, whose own constraint permits a quote. One unescaped quote
+/// Supabase, whose own constraint permits a quote. One unescaped quote
 /// would corrupt the whole exposition, so this is not left to that constraint.
 fn label(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")

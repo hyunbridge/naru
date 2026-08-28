@@ -25,9 +25,29 @@ pub struct Issuer<'a, S: AcmeStore + ?Sized> {
     challenge_ttl_secs: u64,
     /// Renew once remaining lifetime drops below this.
     renewal_window_secs: u64,
+    /// How long to let a published challenge answer reach the rest of the
+    /// fleet before the CA is allowed to validate against any of it. Zero in
+    /// tests, which have no fleet and no patience.
+    propagation: std::time::Duration,
 }
 
 impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
+    /// An issuer with no fleet to wait for. Tests only: on a real edge the
+    /// wait is what stops a CA validating against a peer that has not heard of
+    /// the answer yet.
+    #[cfg(test)]
+    pub fn immediate(
+        store: &'a S,
+        answers: &'a crate::acme::ChallengeAnswers,
+        identity: &'a Identity,
+        directory: &str,
+    ) -> Self {
+        Issuer {
+            propagation: std::time::Duration::ZERO,
+            ..Issuer::new(store, answers, identity, directory)
+        }
+    }
+
     pub fn new(
         store: &'a S,
         answers: &'a crate::acme::ChallengeAnswers,
@@ -41,7 +61,15 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
             directory: directory.to_string(),
             challenge_ttl_secs: 3600,
             renewal_window_secs: 30 * 24 * 3600,
+            propagation: crate::acme::control::ACME_TICK * 2,
         }
+    }
+
+    /// Override the default renewal window. Separate from `new` so the tests,
+    /// which care about issuance and not about calendars, keep the default.
+    pub fn with_renewal_window(mut self, secs: u64) -> Self {
+        self.renewal_window_secs = secs;
+        self
     }
 
     /// This edge's copy of the account credentials, if it has one.
@@ -77,12 +105,8 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
 
     /// Issue or renew as needed.
     ///
-    /// `Ok(None)` means there was nothing to do *yet* — the host is inside its
-    /// failure backoff. That is deliberately not an error: it used to be one,
-    /// and since the loop ticks every five seconds it drove
-    /// `naru_acme_issuance_failures_total` up by twelve a minute per backed-off
-    /// host. The one counter that exists to catch renewal failing quietly was
-    /// being filled by the backoff working exactly as designed.
+    /// `Ok(None)` means the host is inside its failure backoff. Backoff is not
+    /// counted as a new issuance failure.
     pub async fn ensure_certificate(
         &self,
         ca: &dyn CertificateAuthority,
@@ -196,6 +220,7 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
         let csr_der = cert::generate_csr_with_key(&[host.to_string()], &key_pem)?;
 
         let publisher = StorePublisher {
+            propagation: self.propagation,
             store: self.store,
             answers: self.answers,
             order_id: record.order_id.clone(),
@@ -206,10 +231,8 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
             .obtain(host, record.order_url.as_deref(), &csr_der, &publisher)
             .await;
 
-        // Carried back before the `?`, and that ordering is the whole fix: the
-        // URL used to be recorded only on the success path, so a failure left
-        // nothing to resume and every retry spent a fresh order against the
-        // CA's rate limit. `issue_for_host` persists this record either way.
+        // Capture the URL before propagating failure so the stored order remains
+        // resumable and retries do not spend unnecessary CA orders.
         if let Some(url) = publisher.order_url.lock().unwrap().take() {
             record.order_url = Some(url);
         }
@@ -219,6 +242,22 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
         // reach the activation path.
         let info = cert::validate_certificate(&certificate_pem, host, now)?;
 
+        // A certificate that is born inside the renewal window is due the
+        // moment it is installed, so the next tick orders another one, and the
+        // one after that. The CA notices this as rate limiting long before an
+        // operator notices it as cost. It happens when the window is left at a
+        // 90-day default and the CA profile issues something much shorter.
+        let lifetime = info.not_after.saturating_sub(now);
+        if lifetime <= self.renewal_window_secs {
+            tracing::warn!(
+                %host,
+                lifetime_days = lifetime / 86_400,
+                renewal_window_days = self.renewal_window_secs / 86_400,
+                "the certificate this CA issued is no longer than the renewal window; \
+                 every pass will re-issue it until NARU_ACME_RENEWAL_WINDOW_DAYS is lowered"
+            );
+        }
+
         record.status = "VALID".to_string();
         record.certificate = Some(certificate_pem);
         record.not_after = Some(info.not_after);
@@ -227,9 +266,10 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
     }
 }
 
-/// Publishes challenge answers into the control plane, where any edge can find
+/// Publishes challenge answers into Supabase, where any edge can find
 /// them — the CA reaches whichever edge the load balancer picks.
 struct StorePublisher<'a, S: AcmeStore + ?Sized> {
+    propagation: std::time::Duration,
     store: &'a S,
     answers: &'a crate::acme::ChallengeAnswers,
     order_id: String,
@@ -251,13 +291,30 @@ impl<S: AcmeStore + ?Sized> StorePublisher<'_, S> {
             expires_at: self.expires_at,
         };
         self.store.upsert_challenge(&record).await?;
-        // Peers learn of this on their next refresh; this edge is about to be
-        // asked for it, so it learns now.
-        if status == "ACTIVE" {
-            self.answers.publish(&record);
-        } else {
+        if status != "ACTIVE" {
             self.answers.retire(&record);
+            return Ok(());
         }
+
+        // This edge is about to be asked for it, so it learns now.
+        self.answers.publish(&record);
+
+        // And then wait, because it is not the one that will be asked.
+        //
+        // The CA reaches whichever edge the balancer picks, and a peer only
+        // learns of an answer on its next refresh. Publishing and validating in
+        // the same breath is correct on a single edge and a coin flip on a
+        // fleet: half the validations land on an edge that has never heard of
+        // the token and answers 404. Let's Encrypt does retry, and its retries
+        // are not patient enough — with two edges this failed every attempt,
+        // consistently, while the answer was demonstrably serveable from both a
+        // few seconds later.
+        //
+        // Two ticks rather than one: a peer that refreshed a moment before the
+        // write needs a full tick to come back, and the write itself has to
+        // reach Supabase first. This delays issuance and nothing else;
+        // no request path waits on it.
+        tokio::time::sleep(self.propagation).await;
         Ok(())
     }
 }
@@ -419,7 +476,7 @@ mod tests {
         let a = identity("edge-a");
         let b = identity("edge-b");
         let store = store_with(&[&a, &b]).await;
-        let order = Issuer::new(&store, &answers(), &a, "dir")
+        let order = Issuer::immediate(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::new(), "example.com", now())
             .await
             .unwrap()
@@ -436,7 +493,7 @@ mod tests {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
         // Fails after publishing — exactly the window the CA verifies in.
-        let _ = Issuer::new(&store, &answers(), &a, "dir")
+        let _ = Issuer::immediate(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::failing(), "example.com", now())
             .await;
 
@@ -454,7 +511,7 @@ mod tests {
     async fn answers_stop_being_served_once_the_ca_accepts() {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
-        Issuer::new(&store, &answers(), &a, "dir")
+        Issuer::immediate(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::new(), "example.com", now())
             .await
             .unwrap();
@@ -468,7 +525,7 @@ mod tests {
         let store = store_with(&[&a]).await;
         let ca = FakeCa::new();
         let answers = answers();
-        let issuer = Issuer::new(&store, &answers, &a, "dir");
+        let issuer = Issuer::immediate(&store, &answers, &a, "dir");
         issuer
             .ensure_certificate(&ca, "example.com", now())
             .await
@@ -489,7 +546,7 @@ mod tests {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
         let answers = answers();
-        let issuer = Issuer::new(&store, &answers, &a, "dir");
+        let issuer = Issuer::immediate(&store, &answers, &a, "dir");
 
         assert!(
             issuer
@@ -534,7 +591,7 @@ mod tests {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
         let answers = answers();
-        let issuer = Issuer::new(&store, &answers, &a, "dir");
+        let issuer = Issuer::immediate(&store, &answers, &a, "dir");
 
         let failing = FakeCa::failing();
         assert!(
@@ -575,7 +632,7 @@ mod tests {
     async fn a_resumed_order_reuses_the_key_it_already_sealed() {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
-        let _ = Issuer::new(&store, &answers(), &a, "dir")
+        let _ = Issuer::immediate(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::failing(), "example.com", now())
             .await;
         let first = store
@@ -588,7 +645,7 @@ mod tests {
         // Past the backoff, the retry must not mint a second key: the peers
         // already hold sealed copies of the first.
         let later = first.retry_at.unwrap() + 1;
-        Issuer::new(&store, &answers(), &a, "dir")
+        Issuer::immediate(&store, &answers(), &a, "dir")
             .ensure_certificate(&FakeCa::new(), "example.com", later)
             .await
             .unwrap();
@@ -608,12 +665,12 @@ mod tests {
         let a = identity("edge-a");
         let b = identity("edge-b");
         let store = store_with(&[&a, &b]).await;
-        Issuer::new(&store, &answers(), &a, "dir")
+        Issuer::immediate(&store, &answers(), &a, "dir")
             .persist_account(b"{\"credentials\":\"opaque\"}")
             .await
             .unwrap();
 
-        let loaded = Issuer::new(&store, &answers(), &b, "dir")
+        let loaded = Issuer::immediate(&store, &answers(), &b, "dir")
             .load_account_credentials()
             .await
             .unwrap()
@@ -625,13 +682,13 @@ mod tests {
     async fn an_edge_with_no_sealed_copy_says_so_rather_than_registering_again() {
         let a = identity("edge-a");
         let store = store_with(&[&a]).await;
-        Issuer::new(&store, &answers(), &a, "dir")
+        Issuer::immediate(&store, &answers(), &a, "dir")
             .persist_account(b"creds")
             .await
             .unwrap();
 
         let stranger = identity("edge-z");
-        let error = Issuer::new(&store, &answers(), &stranger, "dir")
+        let error = Issuer::immediate(&store, &answers(), &stranger, "dir")
             .load_account_credentials()
             .await
             .expect_err("registering a second account would be worse than failing");

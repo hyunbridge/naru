@@ -1,7 +1,9 @@
-# Allow-list: the build needs four things, and `target/` alone is gigabytes of
-# context that would otherwise be uploaded to build a binary that ignores it.
+# The image build consumes only the Rust package and reviewed PGO profiles.
 *
-!src
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
+!src/
+!src/**
+!pgo/
+!pgo/*.profdata

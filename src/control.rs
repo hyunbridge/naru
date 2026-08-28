@@ -1,25 +1,24 @@
-//! Control-plane synchronization.
+//! Routing configuration synchronization.
 //!
-//! The edge holds no authoritative state. It polls one guarded RPC for the
-//! routes it should serve, compiles them, and swaps the result in. A control
-//! plane outage is survivable: the last good table keeps serving, and only
-//! *changes* stall.
+//! Routes are fetched from Supabase, validated, and atomically installed so a
+//! malformed update never disturbs in-flight requests.
 
-use crate::route::{HeaderMutations, HostEntry, Matcher, Route, RouteStore, RouteTable, Upstream};
-use std::collections::HashMap;
+use crate::route::{
+    HeaderMutations, HostEntry, Matcher, Route, RouteStore, RouteTable, Upstream, UpstreamKey,
+};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
-/// One row of the routing RPC. Rows arrive in match order — the control plane
-/// is responsible for ordering, because "first match wins" is a policy
-/// decision and it belongs where the policy is edited.
+/// One route in match order. Ordering is significant because first match wins.
 #[derive(Debug, serde::Deserialize)]
 pub struct RouteRow {
     pub host: String,
     /// `/api/*`, `/*`, or an exact canonical path.
     pub pattern: String,
-    /// Absolute `https://` origin, optionally with a base path.
+    /// Absolute origin, optionally with a base path. `https://`, or `http://`
+    /// for an origin this edge's own configuration lists as internal.
     pub upstream: String,
     #[serde(default)]
     pub strip_prefix: bool,
@@ -64,26 +63,31 @@ const PROTECTED_RESPONSE_HEADERS: &[&str] = &[
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
-    #[error("control plane: {0}")]
+    #[error("Supabase: {0}")]
     Supabase(#[from] crate::supabase::Error),
 }
 
 pub struct Control {
     client: crate::supabase::Client,
     routes: Arc<RouteStore>,
-    metrics: Arc<crate::serve::Metrics>,
+    metrics: Arc<crate::metrics::Metrics>,
+    /// Origins this edge may reach over its operator's own network. From the
+    /// environment, never from the rows being compiled.
+    internal_upstreams: HashSet<String>,
 }
 
 impl Control {
     pub fn new(
         client: crate::supabase::Client,
         routes: Arc<RouteStore>,
-        metrics: Arc<crate::serve::Metrics>,
+        metrics: Arc<crate::metrics::Metrics>,
+        internal_upstreams: HashSet<String>,
     ) -> Control {
         Control {
             client,
             routes,
             metrics,
+            internal_upstreams,
         }
     }
 
@@ -95,7 +99,7 @@ impl Control {
             .rpc("naru_edge_routes", &serde_json::json!({}))
             .await?;
         let (rows, malformed) = parse_rows(rows);
-        let (table, rejected) = compile(rows, &self.routes.current());
+        let (table, rejected) = compile(rows, &self.routes.current(), &self.internal_upstreams);
         let rejected = malformed + rejected;
         let count = table.route_count();
         // A skipped row is a route a tenant believes is live. The per-row
@@ -141,9 +145,13 @@ fn parse_rows(rows: Vec<serde_json::Value>) -> (Vec<RouteRow>, usize) {
 /// in-flight accounting — intact across a reload. Rebuilding it would hand out
 /// a fresh full budget while the old requests are still running, which is
 /// exactly when the limit matters most.
-fn compile(rows: Vec<RouteRow>, previous: &RouteTable) -> (RouteTable, usize) {
+fn compile(
+    rows: Vec<RouteRow>,
+    previous: &RouteTable,
+    internal_upstreams: &HashSet<String>,
+) -> (RouteTable, usize) {
     let existing = previous.upstreams();
-    let mut interned: HashMap<String, Arc<Upstream>> = HashMap::new();
+    let mut interned: HashMap<UpstreamKey, Arc<Upstream>> = HashMap::new();
     let mut by_host: HashMap<String, HostEntry> = HashMap::new();
     let mut rejected = 0usize;
 
@@ -151,7 +159,10 @@ fn compile(rows: Vec<RouteRow>, previous: &RouteTable) -> (RouteTable, usize) {
         let host = match crate::canonical::canonicalize_host_name(&row.host) {
             Ok(host) => host,
             Err(_) => {
-                warn!(host = %row.host, "control plane sent an invalid host; skipping route");
+                warn!(
+                    host = %row.host,
+                    "routing configuration contains an invalid host; skipping route"
+                );
                 rejected += 1;
                 continue;
             }
@@ -164,36 +175,41 @@ fn compile(rows: Vec<RouteRow>, previous: &RouteTable) -> (RouteTable, usize) {
                 continue;
             }
         };
-        let url = match parse_upstream(&row.upstream) {
-            Some(url) => url,
+        let (url, internal) = match parse_upstream(&row.upstream, internal_upstreams) {
+            Some(parsed) => parsed,
             None => {
                 warn!(upstream = %row.upstream, %host, "invalid upstream; skipping route");
                 rejected += 1;
                 continue;
             }
         };
+        if !internal && crate::proxy::validate_upstream_host(&url).is_err() {
+            warn!(upstream = %row.upstream, %host, "prohibited upstream address; skipping route");
+            rejected += 1;
+            continue;
+        }
 
-        let key = upstream_key(&row, url.as_str());
+        let key = UpstreamKey::new(
+            &url,
+            internal,
+            row.strip_prefix,
+            row.preserve_host,
+            Duration::from_millis(row.timeout_ms),
+            row.max_concurrent as usize,
+        );
         let upstream = interned
             .entry(key.clone())
             .or_insert_with(|| {
-                existing
-                    .get(url.as_str())
-                    .filter(|prior| {
-                        prior.strip_prefix == row.strip_prefix
-                            && prior.preserve_host == row.preserve_host
-                            && prior.timeout == Duration::from_millis(row.timeout_ms)
-                    })
-                    .map(Arc::clone)
-                    .unwrap_or_else(|| {
-                        Arc::new(Upstream::new(
-                            url.clone(),
-                            row.strip_prefix,
-                            row.preserve_host,
-                            Duration::from_millis(row.timeout_ms),
-                            row.max_concurrent as usize,
-                        ))
-                    })
+                existing.get(&key).map(Arc::clone).unwrap_or_else(|| {
+                    Arc::new(Upstream::new(
+                        url.clone(),
+                        internal,
+                        row.strip_prefix,
+                        row.preserve_host,
+                        Duration::from_millis(row.timeout_ms),
+                        row.max_concurrent as usize,
+                    ))
+                })
             })
             .clone();
 
@@ -219,7 +235,7 @@ fn compile(rows: Vec<RouteRow>, previous: &RouteTable) -> (RouteTable, usize) {
 ///
 /// A rejected header is skipped with a warning, like a rejected row: one bad
 /// header must not cost a tenant its whole route. `HeaderValue::from_str` is
-/// what refuses a value carrying CR or LF, so a control plane cannot inject a
+/// what refuses a value carrying CR or LF, so the Supabase backend cannot inject a
 /// second header — or a response — through this.
 fn header_mutations(
     configured: &HashMap<String, Option<String>>,
@@ -285,24 +301,26 @@ fn is_protected_request_header(name: &http::HeaderName) -> bool {
 fn is_protected_response_header(name: &http::HeaderName) -> bool {
     PROTECTED_RESPONSE_HEADERS.contains(&name.as_str())
 }
-
-/// Upstreams are identified by their URL *and* their behavior, so a changed
-/// timeout produces a new upstream rather than silently keeping the old one.
-fn upstream_key(row: &RouteRow, url: &str) -> String {
-    format!(
-        "{url}|{}|{}|{}",
-        row.strip_prefix, row.preserve_host, row.timeout_ms
-    )
-}
-
-/// Upstreams must be HTTPS origins without credentials, query, or fragment.
-/// Plaintext upstreams would silently downgrade a connection the client
-/// believes is protected end to end.
-fn parse_upstream(raw: &str) -> Option<url::Url> {
+/// Upstreams must be origins without credentials, query, or fragment, and
+/// HTTPS unless this edge's own configuration lists the origin as internal.
+///
+/// Returns the URL and whether it matched that list, which is the same
+/// question as "may this be reached over a network the operator controls" —
+/// so an `https://` upstream on a private address needs listing too, and
+/// answering it once here keeps the two relaxations from drifting apart.
+///
+/// Plaintext to a public origin would silently downgrade a connection the
+/// client believes is protected end to end. Plaintext over a segment the
+/// operator already owns — a colocated worker, a cache on the same private
+/// network — buys a certificate to manage rather than a threat removed. The
+/// list says which is which, and it comes from the edge's environment because
+/// a compromised Supabase backend must not be able to answer it.
+fn parse_upstream(raw: &str, internal_upstreams: &HashSet<String>) -> Option<(url::Url, bool)> {
     let url = crate::canonical::parse_origin(raw)?;
     // A base path is allowed here and nowhere else: an upstream may point at a
     // prefix of the origin.
-    (url.scheme() == "https").then_some(url)
+    let internal = internal_upstreams.contains(&url.origin().ascii_serialization());
+    (url.scheme() == "https" || (internal && url.scheme() == "http")).then_some((url, internal))
 }
 
 #[cfg(test)]
@@ -367,6 +385,7 @@ mod tests {
                 row("ok.example", "/*", "https://a.example"),
             ],
             &RouteTable::default(),
+            &HashSet::new(),
         );
         assert_eq!(table.host_count(), 1);
         assert!(table.knows_host("ok.example"));
@@ -426,7 +445,63 @@ mod tests {
     }
 
     fn table_of(rows: Vec<RouteRow>, previous: &RouteTable) -> RouteTable {
-        compile(rows, previous).0
+        compile(rows, previous, &HashSet::new()).0
+    }
+
+    /// The whole point of the list living in the edge's environment: the rows
+    /// are identical, and only the edge's own configuration decides whether a
+    /// plaintext private origin is reachable.
+    #[test]
+    fn only_the_edges_own_list_admits_a_plaintext_upstream() {
+        let rows = || vec![row("a.example", "/*", "http://origin:8080")];
+
+        let (bare, rejected) = compile(rows(), &RouteTable::default(), &HashSet::new());
+        assert_eq!(
+            bare.host_count(),
+            0,
+            "unlisted plaintext upstream is skipped"
+        );
+        assert_eq!(rejected, 1);
+
+        let listed = HashSet::from(["http://origin:8080".to_string()]);
+        let (table, rejected) = compile(rows(), &RouteTable::default(), &listed);
+        assert_eq!(rejected, 0);
+        let route = table.find("a.example", "/").unwrap();
+        assert!(route.upstream.internal);
+
+        // Listing the plaintext origin must not admit the TLS one, a different
+        // port, or a look-alike host.
+        for other in [
+            "https://origin:8080",
+            "http://origin:9090",
+            "http://origin.evil:8080",
+        ] {
+            let (table, _) = compile(
+                vec![row("a.example", "/*", other)],
+                &RouteTable::default(),
+                &listed,
+            );
+            let internal = table
+                .find("a.example", "/")
+                .is_some_and(|route| route.upstream.internal);
+            assert!(!internal, "{other} must not inherit the listed origin");
+        }
+    }
+
+    #[test]
+    fn public_ip_literals_are_rejected_before_the_route_is_installed() {
+        let target = "https://127.0.0.1:8443";
+        let rows = || vec![row("a.example", "/*", target)];
+
+        let (public, rejected) = compile(rows(), &RouteTable::default(), &HashSet::new());
+        assert_eq!(public.host_count(), 0);
+        assert_eq!(rejected, 1);
+
+        let internal = HashSet::from([target.to_string()]);
+        let (private, rejected) = compile(rows(), &RouteTable::default(), &internal);
+        assert_eq!(private.host_count(), 1);
+        assert_eq!(rejected, 0);
+        assert!(private.find("a.example", "/").unwrap().upstream.internal);
     }
 
     fn with_headers(pairs: &[(&str, &str)]) -> RouteRow {
@@ -485,7 +560,7 @@ mod tests {
         );
     }
 
-    /// The control plane is trusted to route, not to write raw response bytes.
+    /// Supabase is trusted to route, not to write raw response bytes.
     #[test]
     fn a_value_that_would_inject_a_second_header_is_refused() {
         assert!(
@@ -542,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_timeout_replaces_the_upstream() {
+    fn upstream_identity_includes_behavior_and_concurrency() {
         let first = table_of(
             vec![row("a.example", "/*", "https://origin.example")],
             &RouteTable::default(),
@@ -555,5 +630,35 @@ mod tests {
         let after = &second.find("a.example", "/").unwrap().upstream;
         assert!(!Arc::ptr_eq(&before, after));
         assert_eq!(after.timeout, Duration::from_millis(5_000));
+
+        let mut low = row("a.example", "/*", "https://origin.example");
+        low.max_concurrent = 2;
+        let mut high = row("b.example", "/*", "https://origin.example");
+        high.max_concurrent = 3;
+        let limits = table_of(vec![low, high], &RouteTable::default());
+        let low = &limits.find("a.example", "/").unwrap().upstream;
+        let high = &limits.find("b.example", "/").unwrap().upstream;
+        assert!(
+            !Arc::ptr_eq(low, high),
+            "different limits must not share one semaphore"
+        );
+        assert_eq!(low.available(), 2);
+        assert_eq!(high.available(), 3);
+
+        let low_before = Arc::clone(low);
+        let high_before = Arc::clone(high);
+        let mut low = row("a.example", "/*", "https://origin.example");
+        low.max_concurrent = 2;
+        let mut high = row("b.example", "/*", "https://origin.example");
+        high.max_concurrent = 3;
+        let reloaded = table_of(vec![low, high], &limits);
+        assert!(Arc::ptr_eq(
+            &low_before,
+            &reloaded.find("a.example", "/").unwrap().upstream
+        ));
+        assert!(Arc::ptr_eq(
+            &high_before,
+            &reloaded.find("b.example", "/").unwrap().upstream
+        ));
     }
 }

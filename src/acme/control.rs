@@ -14,7 +14,10 @@ use tracing::{info, warn};
 
 /// How often the loop wakes. Issuance is rare; this cadence is really about
 /// renewing the lease and noticing a certificate a peer just issued.
-const ACME_TICK: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often every edge refreshes the answers it might be asked for, and
+/// therefore how long a freshly published one can take to reach the fleet.
+/// `issue.rs` waits on this before letting a CA validate.
+pub(crate) const ACME_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often the leader re-seals secrets for the current edge set, which is
 /// what lets a rebuilt edge serve without anything being re-issued.
 const RESEAL_INTERVAL_SECS: u64 = 300;
@@ -27,6 +30,11 @@ pub struct Settings {
     /// External Account Binding: key identifier and base64url MAC key.
     pub eab: Option<(String, String)>,
     pub agree_tos: bool,
+    /// Renew once this much of a certificate's life remains. Sized against
+    /// what the CA actually issues, which is why it is configurable: the
+    /// default suits a 90-day certificate, and a CA profile that halves the
+    /// lifetime has to halve this too or every tick will look like a renewal.
+    pub renewal_window_secs: u64,
 }
 
 /// The issuance control loop.
@@ -38,7 +46,7 @@ pub async fn run(
     identity: Arc<Identity>,
     activator: Arc<Activator>,
     answers: Arc<crate::acme::ChallengeAnswers>,
-    metrics: Arc<crate::serve::Metrics>,
+    metrics: Arc<crate::metrics::Metrics>,
     settings: Settings,
 ) {
     let store_ref: &dyn AcmeStore = store.as_ref();
@@ -51,7 +59,7 @@ pub async fn run(
     // One pass can run far longer than a tick — a CA answers on its own
     // schedule. The default behaviour would then fire every tick it missed back
     // to back, so a slow pass is followed by a burst of passes with no pause
-    // between them, each hammering the control plane. Delay simply resumes the
+    // between them, each hammering Supabase. Delay simply resumes the
     // cadence from whenever the last pass actually finished.
     let mut ticker = tokio::time::interval(ACME_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -60,12 +68,12 @@ pub async fn run(
 
     loop {
         ticker.tick().await;
-        let now = crate::serve::now();
+        let now = crate::now();
 
         // Enrollment publishes this edge's public key and nothing else. Peers
         // cannot seal secrets to an edge that has not published one, so nothing
         // below is worth attempting until it lands — but it is also the first
-        // thing a control-plane outage breaks, which is why it is retried here
+        // thing a Supabase outage breaks, which is why it is retried here
         // rather than being a condition of starting at all.
         if !enrolled {
             match store
@@ -87,7 +95,7 @@ pub async fn run(
         // tells a running edge from one that stopped, and that is enough reason
         // to keep stamping it.
         if let Err(error) = store.heartbeat().await {
-            warn!(%error, "heartbeat failed; this edge will look stopped in the console");
+            warn!(%error, "heartbeat failed; this edge will appear stopped in Supabase");
         }
 
         let leading = match lease.step(now).await {
@@ -98,7 +106,7 @@ pub async fn run(
             }
         };
 
-        // Asked after the lease step, not before: the control plane answers
+        // Asked after the lease step, not before: Supabase answers
         // with the whole fleet's hosts for the leader and this edge's own for
         // anyone else, so asking first would leave an edge that has just taken
         // over driving a subset of the fleet for a tick.
@@ -116,7 +124,7 @@ pub async fn run(
                 match reseal_secrets(store_ref, &identity, &settings.directory.url, &hosts).await {
                     Ok(stale) => reissue = stale,
                     Err(error) => warn!(
-                        error = crate::serve::chain(&error),
+                        error = crate::chain(&error),
                         "re-sealing secrets for the current edge set failed"
                     ),
                 }
@@ -132,7 +140,7 @@ pub async fn run(
 
         // Every edge, holder or not, keeps the answers it might be asked for:
         // the CA validates against whichever edge the balancer picks, and
-        // neither a handshake nor a request should wait on the control plane.
+        // neither a handshake nor a request should wait on Supabase.
         match store.active_challenges().await {
             Ok(challenges) => answers.replace(&challenges),
             Err(error) => warn!(%error, "cannot list challenge answers"),
@@ -145,7 +153,7 @@ pub async fn run(
             .await
         {
             warn!(
-                error = crate::serve::chain(&error),
+                error = crate::chain(&error),
                 "certificate install pass failed"
             );
         }
@@ -233,19 +241,20 @@ async fn drive_issuance(
     lease: &mut LeaseHolder<'_, dyn AcmeStore>,
     identity: &Identity,
     answers: &crate::acme::ChallengeAnswers,
-    metrics: &crate::serve::Metrics,
+    metrics: &crate::metrics::Metrics,
     settings: &Settings,
     hosts: &[String],
     reissue: &[String],
 ) {
-    let issuer = Issuer::new(store, answers, identity, &settings.directory.url);
+    let issuer = Issuer::new(store, answers, identity, &settings.directory.url)
+        .with_renewal_window(settings.renewal_window_secs);
 
     let ca: Box<dyn CertificateAuthority> = match issuer.load_account_credentials().await {
         Ok(Some(credentials)) => match ca::restore(&settings.directory, &credentials).await {
             Ok(ca) => ca,
             Err(error) => {
                 warn!(
-                    error = crate::serve::chain(&error),
+                    error = crate::chain(&error),
                     "cannot restore the ACME account"
                 );
                 return;
@@ -269,7 +278,7 @@ async fn drive_issuance(
                     // restart would register a second one against the CA.
                     if let Err(error) = issuer.persist_account(&credentials).await {
                         warn!(
-                            error = crate::serve::chain(&error),
+                            error = crate::chain(&error),
                             "could not persist the new ACME account"
                         );
                         return;
@@ -279,7 +288,7 @@ async fn drive_issuance(
                 }
                 Err(error) => {
                     warn!(
-                        error = crate::serve::chain(&error),
+                        error = crate::chain(&error),
                         "could not register an ACME account"
                     );
                     return;
@@ -288,7 +297,7 @@ async fn drive_issuance(
         }
         Err(error) => {
             warn!(
-                error = crate::serve::chain(&error),
+                error = crate::chain(&error),
                 "cannot load the ACME account credentials"
             );
             return;
@@ -308,7 +317,7 @@ async fn drive_issuance(
         // the pass they sit in can run for minutes: on the stale value a
         // failure's `retry_at` was set short by however long the pass had
         // already taken, and an expiring certificate looked fresher than it was.
-        let now = crate::serve::now();
+        let now = crate::now();
         match lease.step(now).await {
             Ok(true) => {}
             Ok(false) => {
@@ -340,7 +349,7 @@ async fn drive_issuance(
                 metrics
                     .acme_issuance_failures
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                warn!(error = crate::serve::chain(&error), %host, "issuance failed");
+                warn!(error = crate::chain(&error), %host, "issuance failed");
             }
         }
     }

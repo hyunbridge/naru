@@ -1,6 +1,6 @@
 //! Sealing ACME account and certificate private keys to edge identities.
 //!
-//! Plaintext keys exist only in edge memory. The control plane stores one
+//! Plaintext keys exist only in edge memory. Supabase stores one
 //! recipient-specific ciphertext per active edge, so every edge can serve the
 //! certificate while the database holds nothing usable on its own.
 //!

@@ -1,7 +1,7 @@
 //! Certificate issuance, shared across an active-active edge fleet.
 //!
 //! Every edge serving a host terminates TLS for it, so each of them needs that
-//! host's private key — while the control plane that coordinates them must
+//! host's private key — while the Supabase database that coordinates them must
 //! never hold one in the clear, and an edge that serves someone else must never
 //! be able to open it. That shapes the whole subsystem:
 //!
@@ -44,11 +44,11 @@ pub mod store;
 /// together, expire together, and are replaced together. Holding them apart
 /// meant two update paths for one fact.
 ///
-/// Reading them here rather than asking the control plane is the point. A TLS
+/// Reading them here rather than asking Supabase is the point. A TLS
 /// handshake cannot wait on a database, and neither should an HTTP request: the
 /// challenge path is reachable by anyone, with any host and any token, so a
 /// per-request lookup was a query an unauthenticated client could ask the whole
-/// fleet's control plane for. On a four-core edge that path served 962 req/s at
+/// fleet's Supabase for. On a four-core edge that path served 962 req/s at
 /// 98ms; answering from memory serves 33,000 at 2ms.
 ///
 /// The cost is that an answer another edge just published can take a tick to
@@ -131,7 +131,7 @@ impl ChallengeAnswers {
                         tls_alpn01.insert(host, std::sync::Arc::new(key));
                     }
                     Err(error) => tracing::warn!(
-                        error = crate::serve::chain(&error),
+                        error = crate::chain(&error),
                         %host,
                         "could not build a tls-alpn-01 answer"
                     ),

@@ -5,7 +5,7 @@
 //! authoritative. An edge that is compromised can reach exactly what its role
 //! is allowed to reach and no more.
 
-use crate::serve::now;
+use crate::now;
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// Responses are bounded: a control plane that misbehaves must not be able to
+/// Responses are bounded: a misbehaving Supabase backend must not be able to
 /// exhaust edge memory.
 const MAX_OK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERR_BYTES: usize = 64 * 1024;
@@ -94,16 +94,16 @@ impl Client {
         if let Ok(Some(saved)) = client.load_session() {
             *client.session.lock().await = saved;
         }
-        // A control plane that is unreachable *right now* must not stop the
+        // A Supabase backend that is unreachable *right now* must not stop the
         // edge from starting. It still has its bootstrap certificate, `/readyz`
         // reports the missing routing table honestly, and the session is
         // established by the first call that gets through. Failing here would
-        // turn a control-plane outage into an edge outage at the next restart —
+        // turn a Supabase outage into an edge outage at the next restart —
         // which is precisely when restarts happen.
         if let Err(error) = client.ensure_session().await {
             tracing::warn!(
                 %error,
-                "could not authenticate to the control plane at startup; retrying on demand"
+                "could not authenticate to Supabase at startup; retrying on demand"
             );
         }
         Ok(client)
@@ -157,13 +157,16 @@ impl Client {
 
     /// Replace the held session. A refresh is preferred because it is cheap,
     /// but it falls back to the password: the refresh token can be expired,
-    /// revoked, or — after a start with no reachable control plane — absent
+    /// revoked, or — after a start with no reachable Supabase — absent
     /// entirely. Without the fallback that start would strand the edge with an
-    /// empty token it could never refresh.
+    /// empty token it could never refresh. Transport and server failures are
+    /// returned as-is: another request with the password would hit the same
+    /// outage while hiding the useful failure.
     async fn renew_session(&self, current: &mut Session) -> Result<Session> {
         let session = match self.refresh(&current.refresh_token).await {
             Ok(session) => session,
-            Err(_) => self.password_login().await?,
+            Err(error) if refresh_token_was_rejected(&error) => self.password_login().await?,
+            Err(error) => return Err(error),
         };
         self.persist_session(&session)?;
         *current = session.clone();
@@ -231,6 +234,19 @@ impl Client {
     }
 }
 
+fn refresh_token_was_rejected(error: &Error) -> bool {
+    match error {
+        Error::MissingCredentials => true,
+        Error::Status { status, .. } => matches!(
+            *status,
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+        ),
+        _ => false,
+    }
+}
+
 /// Whether a refusal is worth one fresh sign-in before believing it.
 ///
 /// PostgREST uses 401 for an unverifiable token and 403 when a valid token has a
@@ -277,7 +293,7 @@ async fn limited_bytes(response: reqwest::Response, max: usize) -> Result<Vec<u8
     Ok(output)
 }
 
-/// Whether a control-plane URL may be used at all.
+/// Whether the Supabase backend URL may be used at all.
 ///
 /// Plaintext is permitted only to a loopback address, where there is no network
 /// to intercept. This is the single statement of the rule; configuration
@@ -296,7 +312,7 @@ fn validate_base_url(value: &str) -> Result<String> {
                 .is_ok_and(|address| address.is_loopback())
     });
     if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
-        // Unlike an upstream, the control plane is an origin and nothing below
+        // Unlike an upstream, Supabase is an origin and nothing below
         // it: every path this client builds is appended to it.
         || (url.path() != "/" && !url.path().is_empty())
     {
@@ -342,12 +358,33 @@ mod tests {
         assert!(value.is_null());
     }
 
-    /// A control plane that is down is not a reason to refuse to start: the
+    #[test]
+    fn only_a_rejected_refresh_token_earns_a_password_login() {
+        let status = |status| Error::Status {
+            status,
+            body: String::new(),
+        };
+        assert!(refresh_token_was_rejected(&Error::MissingCredentials));
+        assert!(refresh_token_was_rejected(&status(
+            reqwest::StatusCode::BAD_REQUEST
+        )));
+        assert!(refresh_token_was_rejected(&status(
+            reqwest::StatusCode::UNAUTHORIZED
+        )));
+        assert!(!refresh_token_was_rejected(&status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        )));
+        assert!(!refresh_token_was_rejected(&status(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        )));
+    }
+
+    /// A Supabase outage is not a reason to refuse to start: the
     /// edge still has its bootstrap certificate, and `/readyz` reports the
-    /// missing routing table honestly. Refusing here would turn a control-plane
+    /// missing routing table honestly. Refusing here would turn a Supabase
     /// outage into an edge outage at the next restart.
     #[tokio::test]
-    async fn an_unreachable_control_plane_still_yields_a_client() {
+    async fn an_unreachable_supabase_still_yields_a_client() {
         // Nothing listens on port 1, and loopback refuses immediately.
         let client = Client::connect(Config {
             url: "http://127.0.0.1:1".into(),
@@ -357,11 +394,11 @@ mod tests {
             session_path: None,
         })
         .await
-        .expect("an unreachable control plane must not stop the edge from starting");
+        .expect("an unreachable Supabase must not stop the edge from starting");
         assert!(client.session.lock().await.access_token.is_empty());
     }
 
-    /// A control plane that refuses the first RPC with 403 — the shape
+    /// A Supabase backend that refuses the first RPC with 403 — the shape
     /// PostgREST gives a token whose role holds no EXECUTE — and accepts the
     /// retry. Returns its base URL and the number of RPC calls it saw.
     async fn stub_refusing_once() -> (String, Arc<std::sync::atomic::AtomicUsize>) {

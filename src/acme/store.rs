@@ -1,7 +1,7 @@
-//! ACME state in the control plane.
+//! Durable ACME state.
 //!
-//! Every remote ACME transition is persisted here before the next one is
-//! attempted, so an issuance interrupted by a restart or a failover is resumed
+//! Every ACME transition is persisted here before the next one is
+//! attempted, so an issuance interrupted by a restart is resumed
 //! rather than restarted. Private keys are stored only as HPKE ciphertexts, one
 //! per edge; see [`crate::acme::secrets`].
 
@@ -18,14 +18,10 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("control plane: {0}")]
+    #[error("ACME state: {0}")]
     Backend(String),
-}
-
-impl From<crate::supabase::Error> for StoreError {
-    fn from(error: crate::supabase::Error) -> Self {
-        StoreError::Backend(error.to_string())
-    }
+    #[error("Supabase: {0}")]
+    Supabase(#[from] crate::supabase::Error),
 }
 
 /// Binary columns cross as standard base64. Stated once here rather than by
@@ -195,9 +191,9 @@ pub trait AcmeStore: Send + Sync {
     /// Every active, unexpired answer of either kind.
     ///
     /// In bulk, once per tick, never per request. A TLS handshake cannot wait on
-    /// the control plane, and neither should an HTTP request: a per-token lookup
+    /// Supabase, and neither should an HTTP request: a per-token lookup
     /// on the serving path is a database query any unauthenticated client can
-    /// ask for, against the control plane the whole fleet shares.
+    /// ask for, against the Supabase instance the whole fleet shares.
     async fn active_challenges(&self) -> Result<Vec<AcmeChallenge>>;
 }
 
@@ -416,7 +412,7 @@ impl AcmeStore for SupabaseStore {
 }
 
 // ---------------------------------------------------------------------------
-// In-memory
+// In-memory test model
 // ---------------------------------------------------------------------------
 
 /// A complete in-memory model of the contract above. It exists so the issuance
@@ -425,13 +421,13 @@ impl AcmeStore for SupabaseStore {
 /// be exercised against a live Supabase in a unit test.
 ///
 /// Site assignment is not modelled either: `cert_recipients` answers with every
-/// enrolled edge. Which edges serve which site is a join the control plane owns
+/// enrolled edge. Which edges serve which site is a join Supabase owns
 /// and this side never computes, so a model of it would only restate the SQL.
 /// What is worth testing here is what the edge does with the answer — that a
 /// recipient without an openable copy forces a re-issue — and that takes a
 /// recipient list, not a site table.
 ///
-/// One thing it deliberately does not model: the control plane refuses every
+/// One thing it deliberately does not model: Supabase refuses every
 /// ACME write from an edge that does not hold a live issuance lease. That guard
 /// has no counterpart on this side to get wrong — no parameter, no call order —
 /// so modelling it here would only test the model, while forcing every test
@@ -478,7 +474,7 @@ impl AcmeStore for InMemoryStore {
         Ok(())
     }
 
-    /// Liveness is enforced by the control plane, not modelled here; see the
+    /// Liveness is enforced by Supabase, not modelled here; see the
     /// note on this type.
     async fn heartbeat(&self) -> Result<()> {
         Ok(())
@@ -633,7 +629,7 @@ impl AcmeStore for InMemoryStore {
             .unwrap()
             .challenges
             .values()
-            .filter(|c| c.status == "ACTIVE")
+            .filter(|c| c.status == "ACTIVE" && c.expires_at > crate::now())
             .cloned()
             .collect();
         active.sort_by(|a, b| (&a.host, &a.token).cmp(&(&b.host, &b.token)));
@@ -686,6 +682,7 @@ mod tests {
     #[tokio::test]
     async fn only_active_challenges_are_served() {
         let store = InMemoryStore::new();
+        let now = crate::now();
         let mut challenge = AcmeChallenge {
             order_id: None,
             kind: "http-01".into(),
@@ -693,10 +690,14 @@ mod tests {
             token: "tok".into(),
             response: "tok.thumb".into(),
             status: "ACTIVE".into(),
-            expires_at: 0,
+            expires_at: now + 60,
         };
         store.upsert_challenge(&challenge).await.unwrap();
         assert_eq!(store.active_challenges().await.unwrap().len(), 1);
+        challenge.expires_at = now.saturating_sub(1);
+        store.upsert_challenge(&challenge).await.unwrap();
+        assert!(store.active_challenges().await.unwrap().is_empty());
+        challenge.expires_at = now + 60;
         challenge.status = "VALID".into();
         store.upsert_challenge(&challenge).await.unwrap();
         assert!(store.active_challenges().await.unwrap().is_empty());

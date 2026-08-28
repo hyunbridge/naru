@@ -170,7 +170,7 @@ fn host_matches(san: &str, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::serve::now;
+    use crate::now;
 
     fn self_signed(names: Vec<String>) -> String {
         let key = KeyPair::generate().unwrap();

@@ -1,0 +1,2 @@
+# The stable identity owns files that outlive any one package installation.
+u naru - "naru edge service" /var/lib/naru /usr/sbin/nologin

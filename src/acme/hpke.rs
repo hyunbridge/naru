@@ -6,13 +6,12 @@
 //! A secret is sealed independently to each active edge's public key, and the
 //! resulting recipient-specific ciphertexts are what PostgreSQL stores. Only the
 //! addressed edge can open its copy, with a private key that never leaves that
-//! machine — so a compromised control-plane database yields no usable TLS key.
+//! machine — so a compromised Supabase database yields no usable TLS key.
 
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
 use hpke::{Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable};
-use rand::rngs::OsRng;
 
 type Kem = X25519HkdfSha256;
 type Kdf = HkdfSha256;
@@ -31,7 +30,7 @@ pub enum HpkeError {
 
 /// Generate a fresh X25519 keypair as `(private, public)`.
 pub fn gen_keypair() -> (Vec<u8>, Vec<u8>) {
-    let (sk, pk) = Kem::gen_keypair(&mut OsRng);
+    let (sk, pk) = Kem::gen_keypair();
     (sk.to_bytes().to_vec(), pk.to_bytes().to_vec())
 }
 
@@ -44,9 +43,8 @@ pub fn seal(
 ) -> Result<Vec<u8>, HpkeError> {
     let pk = <Kem as KemTrait>::PublicKey::from_bytes(recipient_pk)
         .map_err(|e| HpkeError::Hpke(format!("{e:?}")))?;
-    let (encapped, mut ctx) =
-        hpke::setup_sender::<Aead, Kdf, Kem, _>(&OpModeS::Base, &pk, info, &mut OsRng)
-            .map_err(|e| HpkeError::Hpke(format!("{e:?}")))?;
+    let (encapped, mut ctx) = hpke::setup_sender::<Aead, Kdf, Kem>(&OpModeS::Base, &pk, info)
+        .map_err(|e| HpkeError::Hpke(format!("{e:?}")))?;
     let ciphertext = ctx
         .seal(plaintext, aad)
         .map_err(|e| HpkeError::Hpke(format!("{e:?}")))?;
@@ -99,6 +97,57 @@ pub fn decrypt_any(sk: &[u8], info: &[u8], aad: &[u8], ciphertexts: &[Vec<u8>]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A blob sealed by the `hpke` version naru shipped before 0.14, opened
+    /// here by the current one.
+    ///
+    /// Sealed secrets live in Supabase indefinitely — a certificate
+    /// key is re-sealed, not re-encrypted, and the ACME account key outlives
+    /// every certificate. So a crate upgrade that changed the ciphersuite
+    /// constants or this module's `encapped || ciphertext` framing would not
+    /// fail a build or a round-trip test; it would fail at runtime, on every
+    /// edge at once, with every existing secret unreadable and no way back.
+    ///
+    /// The vector below was produced by hpke 0.12 with the same suite and
+    /// framing, and is checked in so that any future bump has to open it. Both
+    /// versions implement RFC 9180 and neither is free to move the bytes, but
+    /// "neither is free to" is a claim about the specification, and this is the
+    /// measurement.
+    #[test]
+    fn a_secret_sealed_by_the_previous_hpke_release_still_opens() {
+        const SK: &str = "260b525b652504a3a9603ebd12b307dba10eb09c7577125710a8c828f90452e6";
+        const SEALED: &str = "44f8c4d1a91d71ab303a79e2974897321001620bf0cd0ee72b0118cbd395fe31\
+                              45c4ae328ae9b7d69efdbb0a635e48484adc65ceba433e17c8cb72e7a8ca926f\
+                              4017ed1ee0547ef678b2a8d33589f9bc97f8107d4877b30fdd2cf343ab29f218\
+                              70168d38aac7";
+        const PLAINTEXT: &[u8] = b"a certificate private key, in the shape naru seals one";
+
+        let opened = open(
+            &hex::decode(SK).unwrap(),
+            b"naru/acme/secret",
+            b"edge-1",
+            &hex::decode(SEALED.replace(char::is_whitespace, "")).unwrap(),
+        )
+        .expect("a secret sealed by the previous release must still open");
+        assert_eq!(opened, PLAINTEXT);
+    }
+
+    /// The AAD is not decoration: a copy sealed for one edge must not open
+    /// under another edge's label even with the right private key, or the
+    /// per-recipient binding is cosmetic.
+    #[test]
+    fn the_recipient_label_is_bound_into_the_ciphertext() {
+        const SK: &str = "260b525b652504a3a9603ebd12b307dba10eb09c7577125710a8c828f90452e6";
+        const SEALED: &str = "44f8c4d1a91d71ab303a79e2974897321001620bf0cd0ee72b0118cbd395fe31\
+                              45c4ae328ae9b7d69efdbb0a635e48484adc65ceba433e17c8cb72e7a8ca926f\
+                              4017ed1ee0547ef678b2a8d33589f9bc97f8107d4877b30fdd2cf343ab29f218\
+                              70168d38aac7";
+        let sk = hex::decode(SK).unwrap();
+        let sealed = hex::decode(SEALED.replace(char::is_whitespace, "")).unwrap();
+
+        assert!(open(&sk, b"naru/acme/secret", b"edge-2", &sealed).is_err());
+        assert!(open(&sk, b"naru/acme/other", b"edge-1", &sealed).is_err());
+    }
 
     #[test]
     fn round_trip() {

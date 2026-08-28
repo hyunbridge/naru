@@ -10,7 +10,6 @@ load-bearing.
 ```bash
 cargo test                      # unit tests, all inline
 cargo clippy --all-targets      # kept clean; a warning is a defect
-cd web && pnpm build            # the console
 ```
 
 Building needs cmake and a C compiler, for `aws-lc-sys`.
@@ -29,20 +28,23 @@ relax it without changing both.
 **Name the features you use.** A feature switched on by someone else's
 dependency is not one you have.
 
-**The serving path must not reach the control plane.** Whatever an
-unauthenticated client can trigger is answered from memory; the control plane
-is polled on a tick.
+**The serving path must not perform configuration I/O.** Whatever an
+unauthenticated client can trigger is answered from memory; route sources are
+polled from Supabase on a tick.
 
 **A test CA is not a CA.** Pebble accepts what Let's Encrypt refuses. Changes
 to `acme/` are not proven until they have run against a real directory.
 
-**A recipient set is not a quorum.** A secret is sealed per edge, so "which
-edges hold this" is a real question — but nothing waits on the answer. Each edge
-installs what it can open, on its own. The version that did wait counted votes
-against serving edges instead of comparing the two sets, and reassigning a host
-let a certificate go live that its new edge had never seen. Sealing never
-applies the liveness filter either: an omitted recipient can never recover its
-copy, because re-sealing needs a decryptable one.
+**A recipient set is not a quorum.** Each edge installs secrets it can open
+without waiting for peers. Sealing uses the complete assigned recipient set,
+not a liveness-filtered subset; an omitted edge cannot recover a copy by
+re-sealing unless another eligible edge can decrypt it.
+
+**Canonicalization is a forwarding contract.** The edge only forwards safely
+when its canonical path survives the origin's decode pass unchanged.
+`canonical-vectors.json` is compiled into the test suite and its digest is
+pinned. Do not relax a rule in `canonical.rs` — a dot segment, a duplicate
+slash, an encoded separator — without updating the vectors and round-trip test.
 
 ## Where things live
 
@@ -50,19 +52,20 @@ copy, because re-sealing needs a decryptable one.
 transports; a fourth transport should not touch `serve.rs`, `route.rs` or
 `proxy.rs`. Read `acme/mod.rs` before changing `acme/`.
 
-The control plane is one file, `supabase/migrations/0001_init.sql`, edited in
-place rather than migrated: nothing has shipped. Every table is closed by RLS
-and reached only through `security definer` functions that check their own
-caller.
+`serve.rs` is dispatch and nothing else. Metrics belong in `metrics.rs`,
+listener limits in `listen.rs`, and shared helpers in the crate root. Put a new
+type with its consumers.
+
+`contract/` contains captured Supabase RPC responses, and
+`src/contract.rs` deserializes them into the production types. Change something
+the client reads only together with those fixtures and their pinned digest.
 
 ## Testing
 
 Inline, no fixtures, no framework. One runnable check for anything with a
 branch, a loop, or a security consequence — not a suite per function.
-`acme/store.rs` models the control-plane contract in memory, and what it does
-not cover is documented on the type. Properties that exist only in PostgreSQL —
-the lease guard on ACME writes, the liveness window, order generations — are
-verified against a real instance, not modelled twice.
+`acme/store.rs` contains Supabase adapter and the in-memory test model.
+Persistence branches and security consequences need direct tests.
 
 ## Prose
 

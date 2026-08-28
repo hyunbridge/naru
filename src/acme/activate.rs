@@ -61,7 +61,7 @@ impl Activator {
                 // One host failing to activate must not stop the others: a bad
                 // certificate for one tenant is not an outage for the rest.
                 Err(error) => tracing::warn!(
-                    error = crate::serve::chain(&error),
+                    error = crate::chain(&error),
                     %host,
                     "certificate activation failed"
                 ),
@@ -114,7 +114,7 @@ mod tests {
     use super::*;
     use crate::acme::hpke;
     use crate::acme::store::{InMemoryStore, RecipientCipher};
-    use crate::serve::now;
+    use crate::now;
     use rcgen::{CertificateParams, KeyPair};
 
     fn identity(edge_id: &str) -> Identity {

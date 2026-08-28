@@ -1,0 +1,90 @@
+# Runs Naru as an unprivileged service. See deploy/README.md for installation
+# and for what each block is buying.
+[Unit]
+Description=Naru edge
+Documentation=https://github.com/hyunbridge/naru
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=naru
+Group=naru
+ExecStart=/usr/bin/naru
+EnvironmentFile=/etc/naru/naru.env
+Restart=on-failure
+RestartSec=2
+
+# The working directory, as /var/lib/naru. Migrate identity.key rather than
+# letting Naru mint a new identity during a host replacement.
+StateDirectory=naru
+StateDirectoryMode=0700
+# Anything the service writes below it is its own — identity.key and the auth
+# session — and the default 0022 would make it world-readable.
+UMask=0077
+
+# 80 and 443 without being root, and nothing else. The honest answer is socket
+# activation, which would need LISTEN_FDS support Naru does not have.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Naru raises its own soft limit to the hard limit at startup; this is what the
+# hard limit should be. Below NARU_LIMIT_CONNECTIONS it warns and carries on.
+LimitNOFILE=524288
+
+# Filesystem
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectProc=invisible
+ProcSubset=pid
+
+# Privilege and kernel
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+
+# Syscalls. Tighter than Docker's default seccomp profile, which blocks about
+# 44 of ~350 syscalls and leaves fourteen capabilities in place.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# One `~` inverts the whole line; a second one inside it is read as a syscall
+# named "~@resources" and silently ignored, which is how a deny list ends up
+# denying half of what it claims. `systemd-analyze verify` says so.
+SystemCallFilter=~@privileged
+# @resources is deliberately not denied here: it contains setrlimit, which naru
+# calls at startup to raise its descriptor soft limit. LimitNOFILE= above makes
+# that call a no-op today, but a filtered syscall kills the process by default,
+# and the unit should not depend on soft and hard staying equal.
+# A filtered call fails as an error rather than a SIGSYS, so a syscall this
+# filter did not anticipate degrades instead of taking the edge down.
+SystemCallErrorNumber=EPERM
+
+# AF_NETLINK is not optional: glibc's getaddrinfo uses it for RFC 3484 source
+# address selection, and without it upstream resolution fails in a way that
+# looks like a network fault.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+# Instance metadata. Naru issues over http-01 and tls-alpn-01 and never calls a
+# cloud API, so nothing legitimate goes here — while instance-principal
+# credentials do. proxy.rs already refuses upstreams in 169.254.0.0/16; this is
+# the same refusal one layer down, where compromised code cannot reach around it.
+IPAddressDeny=169.254.169.254
+
+# Naru measures ~35 MB resident. This is headroom, and a ceiling that keeps a
+# leak from taking origin down with it on a 1 GB box.
+MemoryMax=320M
+
+[Install]
+WantedBy=multi-user.target

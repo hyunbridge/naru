@@ -1,38 +1,45 @@
+# Local Supabase project for a naru-only checkout.
 project_id = "naru"
 
 [api]
 enabled = true
-port = 54321
-# Only `public` is exposed. Anything added outside it is unreachable over HTTP.
+port = 56321
 schemas = ["public"]
 extra_search_path = ["public", "extensions"]
 max_rows = 1000
 
 [db]
-port = 54322
+port = 56322
+shadow_port = 56320
 major_version = 15
+
+[studio]
+enabled = true
+port = 56323
+
+[local_smtp]
+enabled = true
+port = 56324
+
+[analytics]
+enabled = true
+port = 56327
 
 [auth]
 enabled = true
 site_url = "http://127.0.0.1:3000"
-# Edges are machine identities created by an operator, not self-service.
+additional_redirect_urls = ["http://127.0.0.1:3000"]
+# Edge identities are provisioned by an operator, never by public signup.
 enable_signup = false
 
-# This key is the email *provider* switch, not the self-service one: with it
-# off, GoTrue answers every password login with "Email logins are disabled" and
-# no edge can authenticate at all. Self-service is closed by `enable_signup`
-# under [auth] above, which is the setting that actually refuses a stranger.
+# This controls password authentication through the email provider. Public
+# signup remains disabled by auth.enable_signup above.
 [auth.email]
 enable_signup = true
 enable_confirmations = false
 
-# Decides which database role a session lands in: `naru_edge` for an account
-# bound to an active edge, `authenticated` for a person. See the hook in the
-# migration. A hosted project needs the same thing enabled in its dashboard.
+# Active edge accounts receive the naru_edge database role in their JWT. A
+# hosted project must enable this same hook in Authentication > Hooks.
 [auth.hook.custom_access_token]
 enabled = true
 uri = "pg-functions://postgres/public/custom_access_token_hook"
-
-[studio]
-enabled = true
-port = 54323

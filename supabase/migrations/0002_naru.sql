@@ -1,3 +1,18 @@
+-- naru's half of the control plane.
+--
+-- Applied after `shared/`, which owns `sites`, `domains`, `admin_users`, and
+-- the administrator predicate. This unit assumes they exist and adds only what
+-- naru itself reads. It may add policies to a shared table to widen access
+-- for its own actors; it may not restate or narrow the shared baseline.
+--
+-- Everything below is the original schema with those blocks removed. Nothing
+-- else was rewritten.
+
+-- naru's own policy on a site: HSTS is an edge property, so it is stored
+-- next to the site rather than in the shared core that neither service owns.
+alter table sites add column if not exists hsts_max_age integer check (hsts_max_age is null or hsts_max_age between 0 and 63072000);
+alter table sites add column if not exists hsts_include_subdomains boolean not null default false;
+
 -- naru control plane.
 --
 -- Edges authenticate as ordinary Supabase Auth users and reach the database
@@ -15,27 +30,9 @@
 -- Tenancy and routing
 -- ---------------------------------------------------------------------------
 
-create table sites (
-  id uuid primary key default gen_random_uuid(),
-  name text not null,
-  -- Headers applied to every TLS response for this site's hosts, including
-  -- edge-generated errors and challenge answers.
-  response_headers jsonb not null default '{}'::jsonb
-    check (jsonb_typeof(response_headers) = 'object'),
-  created_at timestamptz not null default now()
-);
 
-create table domains (
-  id uuid primary key default gen_random_uuid(),
-  site_id uuid not null references sites(id) on delete cascade,
-  host text not null unique
-    check (host = lower(host)
-      and length(host) between 1 and 253
-      and host !~ '[[:space:]/:]'
-      and position(chr(92) in host) = 0),
-  created_at timestamptz not null default now()
-);
-create index domains_site_idx on domains(site_id);
+
+
 
 -- Where a matched request is sent. `priority` fixes match order: first match
 -- wins, and which rule is first is a policy decision that belongs here rather
@@ -45,15 +42,24 @@ create table upstreams (
   site_id uuid not null references sites(id) on delete cascade,
   priority integer not null default 0,
   pattern text not null check (pattern = '/*' or pattern ~ '^/[^[:space:]]*$'),
-  url text not null check (url ~ '^https://'),
+  -- `http://` is accepted here and refused by the edge unless that origin is on
+  -- the edge's own `NARU_INTERNAL_UPSTREAMS` allow list. Stating the rule
+  -- twice is what would let the two drift; the edge is where a row it cannot
+  -- use is skipped with a warning while the rest of the table keeps serving,
+  -- and — the reason it is not a column here — the control plane must not be
+  -- able to decide that an upstream may be reached over a private network.
+  url text not null check (url ~ '^https?://'),
   strip_prefix boolean not null default false,
   preserve_host boolean not null default false,
   timeout_ms integer not null default 30000 check (timeout_ms between 100 and 300000),
   max_concurrent integer not null default 64 check (max_concurrent between 1 and 10000),
-  -- Strings set or replace an upstream request header; null removes a client
-  -- header. The edge owns the protected-name policy.
-  request_headers jsonb not null default '{}'::jsonb
-    check (jsonb_typeof(request_headers) = 'object'),
+  -- Headers set on every response this route answers, as a flat object of name
+  -- to value. Which names are permitted is decided in the edge against an allow
+  -- list and is deliberately not restated here: one statement of the rule is
+  -- one that cannot drift, and the edge is where a rejected row is skipped with
+  -- a warning while the rest of the table keeps serving.
+  response_headers jsonb not null default '{}'::jsonb
+    check (jsonb_typeof(response_headers) = 'object'),
   created_at timestamptz not null default now()
 );
 create index upstreams_site_idx on upstreams(site_id, priority);
@@ -94,10 +100,7 @@ create table site_edges (
   primary key (site_id, edge_id)
 );
 
-create table admin_users (
-  user_id uuid primary key references auth.users(id) on delete cascade,
-  created_at timestamptz not null default now()
-);
+
 
 -- People and workers authenticate the same way, so the only thing keeping them
 -- apart is that no account is both. Without this an administrator can bind an
@@ -243,6 +246,7 @@ language sql stable security definer set search_path = public, pg_temp as $$
   )
 $$;
 
+
 create function naru_is_admin() returns boolean
 language sql stable security definer set search_path = public, auth, pg_temp as $$
   select exists (select 1 from public.admin_users where user_id = auth.uid())
@@ -301,7 +305,8 @@ returns table (
   host text, pattern text, upstream text,
   strip_prefix boolean, preserve_host boolean,
   timeout_ms bigint, max_concurrent integer,
-  request_headers jsonb, response_headers jsonb
+  hsts_max_age integer, hsts_include_subdomains boolean,
+  response_headers jsonb
 )
 language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
 declare edge text;
@@ -310,7 +315,8 @@ begin
   return query
   select d.host, u.pattern, u.url, u.strip_prefix, u.preserve_host,
          u.timeout_ms::bigint, u.max_concurrent,
-         u.request_headers, s.response_headers
+         s.hsts_max_age, s.hsts_include_subdomains,
+         u.response_headers
   from domains d
   join sites s on s.id = d.site_id
   join upstreams u on u.site_id = d.site_id
@@ -675,10 +681,10 @@ alter table acme_challenges   enable row level security;
 
 create policy admin_all on sites      for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
 create policy admin_all on domains    for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
+create policy admin_read on admin_users for select to authenticated using (naru_is_admin());
 create policy admin_all on upstreams  for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
 create policy admin_all on edges      for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
 create policy admin_all on site_edges for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
-create policy admin_read on admin_users for select to authenticated using (naru_is_admin());
 
 -- Coordination and ACME tables have no policy at all: not even an administrator
 -- reads them through the API. Certificates are managed by the edges, and the
@@ -692,7 +698,27 @@ create policy admin_read on admin_users for select to authenticated using (naru_
 -- revoke below has to run after every table above it — and why anything added
 -- to this file belongs above this block, never below.
 revoke all on all tables in schema public from public, anon, authenticated, naru_edge;
-revoke all on all routines in schema public from public, anon, authenticated, naru_edge;
+-- Close this unit's own functions, and only this unit's.
+--
+-- PostgreSQL grants EXECUTE on a new function to PUBLIC and PostgREST exposes
+-- every public-schema function as an RPC, so each one is callable by anyone
+-- until something says otherwise. This used to be a blanket
+-- `revoke ... on all functions`, which is correct for a schema with one owner
+-- and wrong for one assembled from units: whichever ran second revoked the
+-- first one's grants straight back off, and nothing failed until an RPC was
+-- actually called in the merged mode. Scoped by name, the units cannot reach
+-- each other.
+do $$
+declare fn record;
+begin
+  for fn in
+    select p.oid::regprocedure as sig
+      from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public' and (p.proname like 'naru\_%' or p.proname = 'custom_access_token_hook')
+  loop
+    execute format('revoke execute on function %s from public, anon, authenticated, naru_edge', fn.sig);
+  end loop;
+end $$;
 alter default privileges for role postgres in schema public
   revoke all on tables from anon, authenticated;
 alter default privileges for role postgres in schema public

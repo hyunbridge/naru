@@ -1,0 +1,5 @@
+naru (0.1.0-1) unstable; urgency=medium
+
+  * Package naru for systemd-based Debian edge hosts.
+
+ -- Hyungyo Seo <51025374+hyunbridge@users.noreply.github.com>  Thu, 27 Aug 2026 18:00:00 +0900

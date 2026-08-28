@@ -1,0 +1,295 @@
+# What a release publishes, and why it is three things rather than one.
+#
+#   docker.io/<namespace>/naru:<tag>  multi-arch image, amd64 + arm64
+#   naru-x86_64-linux-gnu  a bare binary, attached to the release
+#   naru_<version>_amd64.deb  the same PGO binary with systemd integration
+#
+# One image for both architectures. No CPU-tuned variant is published for
+# either: `znver1` and `neoverse-n1` were both measured on the hardware they
+# name and neither moves this binary — see the Dockerfile.
+#
+# The E2.1.Micro has 954 MB, where a container daemon costs a fifth of the box,
+# so it runs a systemd unit against a bare binary instead — see deploy/. That
+# deployment is the only consumer of a bare binary, and it wants a file rather
+# than an image.
+#
+# That binary is generic, not `znver1`, because the tuning measured at nothing
+# on the hardware it was for: 10,659 requests per second against 10,597 on the
+# EPYC 7551 edges, six samples each, ranges overlapping. Combined with PGO it
+# was worse than PGO alone — 11,348 against 11,464. The plausible reason is
+# that Zen 1's additions are AVX2, BMI2, ADX and SHA-NI, and the code that
+# would use them is aws-lc's hand-written assembly, which selects an
+# implementation by CPUID at run time and never sees `-C target-cpu` at all.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  # So the matrix can be exercised without spending a tag on it.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ${{ vars.DOCKERHUB_NAMESPACE || 'local' }}/naru
+
+jobs:
+  # One image per architecture, native — no QEMU. An x86_64 rustc under
+  # qemu-user segfaults before it can print its own version, and emulating the
+  # arm64 build on an amd64 runner is slow enough to matter on a fat-LTO build.
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+            target_cpu: ""
+            suffix: ""
+            # `auto` resolves to the committed x86-64 profile.
+            profile: auto
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+            target_cpu: ""
+            suffix: ""
+            # `auto` resolves to the committed aarch64 profile, the same way
+            # amd64 resolves to the x86-64 one. Naming the file per entry is
+            # avoided on purpose: `auto` reads BuildKit's target architecture,
+            # so nobody can hand a build the other architecture's profile,
+            # which rustc would accept without a warning.
+            profile: auto
+
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+        if: github.event_name == 'push'
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # By digest, so the manifest below can assemble the two generic builds
+      # without either of them having claimed the tag first.
+      - name: Build
+        id: build
+        uses: docker/build-push-action@ca877d9245402d1537745e0e356eab47c3520991 # v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            TARGET_CPU=${{ matrix.target_cpu }}
+            PROFILE=${{ matrix.profile }}
+          push: ${{ github.event_name == 'push' }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name == 'push' }}
+          cache-from: type=gha,scope=${{ matrix.arch }}${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}${{ matrix.suffix }}
+
+      # distroless has no shell, so a deliberate missing-configuration failure
+      # proves the binary loaded, linked and parsed its environment.
+      #
+      # Only the untuned builds. A binary compiled for neoverse-n1 may execute
+      # nothing at all on whatever core a hosted arm64 runner turns out to be,
+      # and failing a release for that has nothing to do with the release.
+      - name: The binary runs
+        if: matrix.target_cpu == ''
+        run: |
+          set -o pipefail
+          docker buildx build --platform ${{ matrix.platform }} --load -t naru:smoke \
+            --build-arg TARGET_CPU=${{ matrix.target_cpu }} \
+            --build-arg PROFILE=${{ matrix.profile }} \
+            --cache-from type=gha,scope=${{ matrix.arch }}${{ matrix.suffix }} .
+          docker run --rm naru:smoke 2>&1 | tee /tmp/out.txt || true
+          grep -q "NARU_SUPABASE_URL" /tmp/out.txt
+
+      - name: Record the digest
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${{ matrix.arch }}${{ matrix.suffix }}=${digest//:/-}"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          name: digest-${{ matrix.arch }}${{ matrix.suffix }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+
+  # The two builds become one tag: a manifest over digests that are already
+  # pushed, so nothing is rebuilt here.
+  manifest:
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3
+      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Assemble
+        run: |
+          set -euo pipefail
+          digest() { basename "$(ls /tmp/digests/$1=* )" | cut -d= -f2 | tr '-' ':'; }
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tags=(-t "$IMAGE:${GITHUB_REF_NAME}" -t "$IMAGE:latest")
+            inspect_tag="$IMAGE:${GITHUB_REF_NAME}"
+          else
+            tags=(-t "$IMAGE:main" -t "$IMAGE:sha-${GITHUB_SHA}")
+            inspect_tag="$IMAGE:sha-${GITHUB_SHA}"
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "$IMAGE@$(digest amd64)" "$IMAGE@$(digest arm64)"
+          docker buildx imagetools inspect "$inspect_tag"
+
+  # The one bare binary anything asks for: the E2.1.Micro edges, which run a
+  # systemd unit because a container daemon would cost a fifth of their memory.
+  #
+  # PGO is worth 8.2% here and stays: 11,464 requests per second against 10,597,
+  # six samples each, non-overlapping ranges, on the hardware that runs it. It
+  # holds even though the committed profile was collected before HTTP/3 left the
+  # build — a matching profile goes stale rather than wrong.
+  binary:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+
+      - name: Install build and package tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake lintian
+          cargo install --locked cargo-deb --version 3.7.0
+
+      # Pinned to a release, never `ubuntu-latest`. A bare binary links the
+      # host's glibc, and symbol versioning only runs forwards: a binary runs
+      # on the glibc it was built against or newer, never older.
+      #
+      # What sets the floor is the newest-versioned symbol the code actually
+      # references, not the builder's version — this tree currently tops out at
+      # GLIBC_2.38 whether it is built on 2.39 or 2.41. Pinning is not fixing a
+      # failure; it is keeping a future one from arriving through
+      # `ubuntu-latest` rolling to the next LTS, where the first symptom is an
+      # edge that will not start. The step below prints the requirement so the
+      # claim stays checkable rather than assumed.
+      - name: Build
+        run: |
+          set -o pipefail
+          RUSTFLAGS="-Cprofile-use=$PWD/pgo/naru-x86_64.profdata" \
+            cargo build --release --locked 2>&1 | tee /tmp/build.log
+          # `-Cprofile-use` against a profile rustc cannot read is a warning,
+          # and the build that follows looks exactly like a successful one
+          # while being materially slower.
+          if grep -qE "warning:.*(instrumentation profile|profile.*not found|profile data)" /tmp/build.log; then
+            echo "asked for a profile and did not get one" >&2; exit 1
+          fi
+          install -m 0755 target/release/naru naru-x86_64-linux-gnu
+
+      # Generic now, so it does run here: whatever part the runner turns out to
+      # be executes a baseline x86-64 binary.
+      - name: The binary runs
+        run: |
+          set -o pipefail
+          ./naru-x86_64-linux-gnu 2>&1 | tee /tmp/out.txt || true
+          grep -q "NARU_SUPABASE_URL" /tmp/out.txt
+
+      - name: What it needs from the host
+        run: |
+          echo "--- highest glibc symbol version required:"
+          readelf -V naru-x86_64-linux-gnu | grep -oE "GLIBC_[0-9]+\.[0-9]+" | sort -Vu | tail -1
+          echo "--- shared libraries:"
+          readelf -d naru-x86_64-linux-gnu | grep NEEDED
+
+      # Reuse the PGO build above. Letting cargo-deb build again would put a
+      # different, unprofiled binary in the package while the release attached
+      # beside it remained profiled.
+      - name: Package for Debian
+        run: |
+          # Every main build carries the same Cargo version, so apt sees no
+          # upgrade and leaves the running edge on the binary it already has.
+          # Stamp one that sorts: `+` puts a snapshot above the plain version,
+          # so it supersedes both the last snapshot and an installed release,
+          # and the UTC build time orders the snapshots among themselves. Build
+          # time rather than the commit's, because this history gets rewritten
+          # and an author date can move backwards.
+          #
+          # The cost of `+` over `~` is that a tag must bump the version to
+          # outrank the snapshots that preceded it: re-tagging the version
+          # already in Cargo.toml would publish a package that apt reads as a
+          # downgrade.
+          #
+          # cargo-deb reads the version from the changelog it packages, so the
+          # entry is written with the same string; a mismatch is a lintian
+          # failure at the gate below.
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+            stamped="${version}+main.$(date -u +%Y%m%d%H%M%S).g$(git rev-parse --short=7 HEAD)"
+            { printf 'naru (%s) unstable; urgency=medium\n\n  * Automated build from main at %s.\n\n -- %s  %s\n\n' \
+                "$stamped" "$GITHUB_SHA" \
+                "Hyungyo Seo <51025374+hyunbridge@users.noreply.github.com>" \
+                "$(date -uR)"
+              cat deploy/debian/changelog
+            } > /tmp/changelog && cp /tmp/changelog deploy/debian/changelog
+            set -- --deb-version "$stamped"
+          fi
+          cargo deb --locked --no-build --no-strip "$@"
+          dpkg-deb --info target/debian/naru_*.deb
+          dpkg-deb --contents target/debian/naru_*.deb
+          lintian --fail-on error target/debian/naru_*.deb
+
+      - name: Checksum
+        run: sha256sum naru-x86_64-linux-gnu target/debian/naru_*.deb | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: naru-${{ github.sha }}
+          path: |
+            naru-x86_64-linux-gnu
+            target/debian/naru_*.deb
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        if: github.ref == 'refs/heads/main'
+        with:
+          tag_name: main-${{ github.sha }}
+          prerelease: true
+          body: |
+            Automated build for [`${{ github.sha }}`](https://github.com/hyunbridge/naru/commit/${{ github.sha }}).
+          files: |
+            naru-x86_64-linux-gnu
+            target/debian/naru_*.deb
+            SHA256SUMS
+          fail_on_unmatched_files: true
+
+      - uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            naru-x86_64-linux-gnu
+            target/debian/naru_*.deb
+            SHA256SUMS
+          fail_on_unmatched_files: true

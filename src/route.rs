@@ -1,11 +1,12 @@
 //! The routing table: host and path to upstream.
 //!
-//! The table is rebuilt wholesale from the control plane and swapped in
+//! The table is rebuilt wholesale from its configured source and swapped in
 //! atomically. A request acquires the current table once and keeps that exact
 //! table for its whole lifetime, so a reload can never disturb an in-flight
 //! request.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -17,31 +18,103 @@ use tokio::sync::Semaphore;
 /// starve every other tenant.
 #[derive(Debug)]
 pub struct Upstream {
-    /// Absolute `https://` origin, optionally with a base path.
+    /// Absolute origin, optionally with a base path. `https://` unless
+    /// `internal`.
     pub url: url::Url,
+    pub(crate) scheme: http::uri::Scheme,
+    pub(crate) authority: http::uri::Authority,
+    pub(crate) authority_header: http::HeaderValue,
+    /// Configuration is already serialized, so decoding this would change the
+    /// origin's own path when the request path is appended.
+    pub(crate) base_path: Box<str>,
+    /// Reached over a private network naru operates, so `http://` and a
+    /// private address are permitted and the public-address resolver is not
+    /// used. Set by an administrator per upstream; never inferred.
+    pub internal: bool,
     /// Strip the route's matched prefix before appending to the upstream path.
     pub strip_prefix: bool,
     /// Forward the client's `Host` rather than the upstream's own.
     pub preserve_host: bool,
     pub timeout: Duration,
+    max_concurrent: usize,
     permits: Arc<Semaphore>,
 }
 
-impl Upstream {
-    pub fn new(
-        url: url::Url,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct UpstreamKey {
+    url: url::Url,
+    internal: bool,
+    strip_prefix: bool,
+    preserve_host: bool,
+    timeout: Duration,
+    max_concurrent: usize,
+}
+
+impl UpstreamKey {
+    pub(crate) fn new(
+        url: &url::Url,
+        internal: bool,
         strip_prefix: bool,
         preserve_host: bool,
         timeout: Duration,
         max_concurrent: usize,
     ) -> Self {
-        Upstream {
-            url,
+        UpstreamKey {
+            url: url.clone(),
+            internal,
             strip_prefix,
             preserve_host,
             timeout,
-            permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            max_concurrent: max_concurrent.max(1),
         }
+    }
+}
+
+impl Upstream {
+    pub fn new(
+        url: url::Url,
+        internal: bool,
+        strip_prefix: bool,
+        preserve_host: bool,
+        timeout: Duration,
+        max_concurrent: usize,
+    ) -> Self {
+        let max_concurrent = max_concurrent.max(1);
+        let scheme = url
+            .scheme()
+            .parse()
+            .expect("a parsed URL has a valid HTTP scheme");
+        let authority: http::uri::Authority = url
+            [url::Position::BeforeHost..url::Position::AfterPort]
+            .parse()
+            .expect("a parsed URL has a valid HTTP authority");
+        let authority_header = http::HeaderValue::from_str(authority.as_str())
+            .expect("a parsed URL authority is a valid Host value");
+        let base_path = url.path().trim_end_matches('/').into();
+        Upstream {
+            url,
+            scheme,
+            authority,
+            authority_header,
+            base_path,
+            internal,
+            strip_prefix,
+            preserve_host,
+            timeout,
+            max_concurrent,
+            permits: Arc::new(Semaphore::new(max_concurrent)),
+        }
+    }
+
+    pub(crate) fn key(&self) -> UpstreamKey {
+        UpstreamKey::new(
+            &self.url,
+            self.internal,
+            self.strip_prefix,
+            self.preserve_host,
+            self.timeout,
+            self.max_concurrent,
+        )
     }
 
     /// Take a slot, or `None` if this upstream is already at its limit. The
@@ -133,27 +206,69 @@ pub struct HostEntry {
     pub response_headers: Arc<HeaderMutations>,
 }
 
+impl HostEntry {
+    /// First matching route in declaration order, or `None`.
+    pub fn route_for(&self, path: &str) -> Option<&Route> {
+        self.routes.iter().find(|route| route.matcher.matches(path))
+    }
+}
+
 /// An immutable point-in-time view of all routing.
 #[derive(Debug, Default)]
 pub struct RouteTable {
-    by_host: HashMap<String, HostEntry>,
+    // A request can only look up an attacker-controlled host, never insert it;
+    // every key came from bounded configuration and the table is bounded. Forced
+    // collisions can therefore scan at most that bounded set, so SipHash's
+    // protection against attacker-chosen inserted keys buys no stronger bound.
+    by_host: HashMap<String, HostEntry, BuildHasherDefault<HostHasher>>,
+}
+
+struct HostHasher(u64);
+
+impl Default for HostHasher {
+    fn default() -> Self {
+        HostHasher(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for HostHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
 }
 
 impl RouteTable {
     pub fn new(hosts: HashMap<String, HostEntry>) -> RouteTable {
-        RouteTable { by_host: hosts }
+        RouteTable {
+            by_host: hosts.into_iter().collect(),
+        }
     }
 
-    /// First matching route in declaration order, or `None`.
+    /// Everything the table knows about one host, found once.
+    ///
+    /// The caller needs the host headers and the route, and looking each up
+    /// separately hashed an attacker-controlled host string twice per request.
+    pub fn host(&self, host: &str) -> Option<&HostEntry> {
+        self.by_host.get(host)
+    }
+
+    /// First matching route in declaration order, or `None`. Serving goes
+    /// through [`RouteTable::host`] so it hashes once; this is the direct form
+    /// the tests are written against.
+    #[cfg(test)]
     pub fn find(&self, host: &str, path: &str) -> Option<&Route> {
-        self.by_host
-            .get(host)?
-            .routes
-            .iter()
-            .find(|route| route.matcher.matches(path))
+        self.by_host.get(host)?.route_for(path)
     }
 
     /// The host's prevalidated response headers.
+    #[cfg(test)]
     pub fn headers(&self, host: &str) -> Option<&Arc<HeaderMutations>> {
         Some(&self.by_host.get(host)?.response_headers)
     }
@@ -172,14 +287,14 @@ impl RouteTable {
         self.by_host.values().map(|entry| entry.routes.len()).sum()
     }
 
-    /// Every distinct upstream in the table, keyed by URL. Used to carry
-    /// unchanged upstreams — and their in-flight concurrency accounting —
-    /// across a reload instead of resetting them.
-    pub fn upstreams(&self) -> HashMap<String, Arc<Upstream>> {
+    /// Every distinct upstream in the table, keyed by all behavior that makes
+    /// its connection pool or concurrency accounting different. Used to carry
+    /// unchanged upstreams across a reload instead of resetting them.
+    pub(crate) fn upstreams(&self) -> HashMap<UpstreamKey, Arc<Upstream>> {
         self.by_host
             .values()
             .flat_map(|entry| &entry.routes)
-            .map(|route| (route.upstream.url.to_string(), Arc::clone(&route.upstream)))
+            .map(|route| (route.upstream.key(), Arc::clone(&route.upstream)))
             .collect()
     }
 }
@@ -217,6 +332,7 @@ mod tests {
     fn upstream(url: &str) -> Arc<Upstream> {
         Arc::new(Upstream::new(
             url::Url::parse(url).unwrap(),
+            false,
             false,
             false,
             Duration::from_secs(30),
@@ -264,6 +380,38 @@ mod tests {
 
         for bad in ["about", "/a//b", "/a/../b"] {
             assert!(Matcher::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fast_host_lookup_matches_the_standard_map_on_awkward_inputs() {
+        let keys = [
+            "",
+            "example.com",
+            "a.example.com",
+            "xn--bcher-kva.example",
+            "one-hundred-and-twenty-seven-characters-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example",
+        ];
+        let standard = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| ((*key).to_string(), index))
+            .collect::<HashMap<_, _>>();
+        let fast = standard
+            .iter()
+            .map(|(key, value)| (key.clone(), *value))
+            .collect::<HashMap<_, _, BuildHasherDefault<HostHasher>>>();
+
+        for candidate in [
+            "",
+            "example.com",
+            "Example.COM",
+            "a.example.com",
+            "missing.example",
+            "xn--bcher-kva.example",
+            "one-hundred-and-twenty-seven-characters-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example",
+        ] {
+            assert_eq!(fast.get(candidate), standard.get(candidate), "{candidate}");
         }
     }
 

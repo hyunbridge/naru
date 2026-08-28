@@ -1,0 +1,176 @@
+{
+  "_": [
+    "Canonicalization and forwarding round-trip vectors for naru.",
+    "",
+    "naru canonicalizes request paths, re-encodes '%' as '%25', and forwards.",
+    "An origin decode pass must arrive at the exact string naru selected.",
+    "A change that breaks this fixed point is a cross-layer path disagreement.",
+    "",
+    "This file is compiled into the test suite and its SHA-256 is pinned in",
+    "source so an accidental edit fails loudly rather than drifting.",
+    "",
+    "Errors are named here rather than by Rust variant, so the file does",
+    "not depend on either project's types."
+  ],
+  "paths": [
+    {
+      "in": "/",
+      "ok": "/"
+    },
+    {
+      "in": "/a/b/c",
+      "ok": "/a/b/c"
+    },
+    {
+      "in": "/About",
+      "ok": "/About",
+      "note": "case is preserved; only hosts lowercase"
+    },
+    {
+      "in": "/a%20b",
+      "ok": "/a b"
+    },
+    {
+      "in": "/a/",
+      "ok": "/a/",
+      "note": "a trailing slash is significant"
+    },
+    {
+      "in": "/e\u0301",
+      "ok": "/\u00e9",
+      "note": "NFC: decomposed input normalizes"
+    },
+    {
+      "in": "/a%252Fb",
+      "ok": "/a%2Fb",
+      "note": "one decode pass; %252F is literal text, never a separator"
+    },
+    {
+      "in": "/a%25",
+      "ok": "/a%"
+    },
+    {
+      "in": "/~user/.well-known/x",
+      "ok": "/~user/.well-known/x",
+      "note": "a leading dot in a segment is not a dot segment"
+    },
+    {
+      "in": "a/b",
+      "err": "not-origin-form"
+    },
+    {
+      "in": "",
+      "err": "not-origin-form"
+    },
+    {
+      "in": "/a//b",
+      "err": "empty-segment"
+    },
+    {
+      "in": "//a",
+      "err": "empty-segment"
+    },
+    {
+      "in": "/./a",
+      "err": "dot-segment"
+    },
+    {
+      "in": "/a/../b",
+      "err": "dot-segment"
+    },
+    {
+      "in": "/a/..",
+      "err": "dot-segment"
+    },
+    {
+      "in": "/a%2Fb",
+      "err": "encoded-separator"
+    },
+    {
+      "in": "/a%2fb",
+      "err": "encoded-separator",
+      "note": "hex case does not matter"
+    },
+    {
+      "in": "/a%5Cb",
+      "err": "encoded-separator"
+    },
+    {
+      "in": "/a\\b",
+      "err": "encoded-separator"
+    },
+    {
+      "in": "/a%2",
+      "err": "bad-escape"
+    },
+    {
+      "in": "/a%",
+      "err": "bad-escape"
+    },
+    {
+      "in": "/a%zz",
+      "err": "bad-escape"
+    },
+    {
+      "in": "/a%00b",
+      "err": "control-char"
+    },
+    {
+      "in": "/a\u0007b",
+      "err": "control-char"
+    },
+    {
+      "in": "/a%FFb",
+      "err": "not-utf8"
+    }
+  ],
+  "hosts": [
+    {
+      "in": "Example.COM",
+      "name": "example.com",
+      "port": null
+    },
+    {
+      "in": "example.com.",
+      "name": "example.com",
+      "port": null,
+      "note": "the root label is dropped"
+    },
+    {
+      "in": "example.com:8080",
+      "name": "example.com",
+      "port": 8080
+    },
+    {
+      "in": "B\u00fccher.example",
+      "name": "xn--bcher-kva.example",
+      "port": null
+    },
+    {
+      "in": "127.0.0.1",
+      "name": "127.0.0.1",
+      "port": null
+    },
+    {
+      "in": "[::1]:443",
+      "name": "::1",
+      "port": 443
+    },
+    {
+      "in": "",
+      "err": true
+    },
+    {
+      "in": "exa mple.com",
+      "err": true
+    },
+    {
+      "in": "example.com:99999",
+      "err": true
+    },
+    {
+      "in": "[::1",
+      "err": true
+    }
+  ]
+}

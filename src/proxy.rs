@@ -3,13 +3,27 @@
 use crate::request::Request;
 use crate::route::Upstream;
 use futures_util::StreamExt;
-use http::header::{self, HeaderMap, HeaderName};
-use http_body_util::BodyExt;
-use std::collections::{HashMap, HashSet};
+use http::header::HeaderName;
+use http::header::{self, HeaderMap};
+use http::uri::PathAndQuery;
+use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::Name;
+use hyper_util::client::legacy::{Client, Error as ClientError};
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tower_service::Service;
 
 /// How many idle connections to keep per upstream. Reverse proxying is the
 /// whole workload here, so a pool sized for occasional use would mean a fresh
@@ -17,6 +31,11 @@ use std::time::{Duration, Instant};
 const POOL_MAX_IDLE_PER_HOST: usize = 64;
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const VIA: HeaderName = HeaderName::from_static("via");
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 /// How long a resolved address set is reused.
 // ponytail: fixed TTL, not the record's own. `lookup_host` does not expose TTLs;
@@ -75,36 +94,76 @@ impl ProxyError {
     }
 }
 
-/// Sort one `reqwest` failure into the variant an operator can act on.
+/// Sort one client failure into the variant an operator can act on.
 ///
 /// The resolver refuses a private address by returning `PermissionDenied`,
 /// which reaches here wrapped as an ordinary connect failure. Recovering it is
 /// worth the chain walk: "someone pointed an upstream at 169.254.169.254" and
 /// "the origin is down" are the same 502 and want opposite responses.
-fn classify(error: &reqwest::Error) -> ProxyError {
-    if error.is_timeout() {
+fn classify(error: &ClientError) -> ProxyError {
+    classify_error(error, error.is_connect())
+}
+
+fn classify_error(error: &(dyn StdError + 'static), connect: bool) -> ProxyError {
+    if timed_out(error) {
         ProxyError::Timeout
-    } else if error.is_connect() {
+    } else if connect {
         if refused_by_resolver(error) {
             ProxyError::ProhibitedAddress
         } else {
             ProxyError::Connect(error.to_string())
         }
-    } else if error.is_body() {
+    } else if caused_by::<RequestBodyFailure>(error).is_some() {
         ProxyError::RequestBody(error.to_string())
-    } else if error.is_decode() {
+    } else if caused_by::<hyper::Error>(error)
+        .is_some_and(|error| error.is_parse() || error.is_incomplete_message())
+    {
         ProxyError::Response(error.to_string())
     } else {
         ProxyError::Upstream(error.to_string())
     }
 }
 
-fn refused_by_resolver(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| error.source()).any(|error| {
-        error
+fn caused_by<'a, E: StdError + 'static>(mut error: &'a (dyn StdError + 'static)) -> Option<&'a E> {
+    loop {
+        if let Some(error) = error.downcast_ref() {
+            return Some(error);
+        }
+        error = error.source()?;
+    }
+}
+
+fn timed_out(mut error: &(dyn StdError + 'static)) -> bool {
+    loop {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+            || error
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_timeout)
+        {
+            return true;
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
+}
+
+fn refused_by_resolver(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error
             .downcast_ref::<std::io::Error>()
             .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-    })
+        {
+            return true;
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
 }
 
 /// A resolver that only ever hands the connector public addresses.
@@ -115,6 +174,7 @@ fn refused_by_resolver(error: &(dyn std::error::Error + 'static)) -> bool {
 /// moment the connection is made, so there is no window between check and use.
 type DnsCache = Arc<Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>>;
 
+#[derive(Clone)]
 struct PublicDnsResolver {
     cache: DnsCache,
 }
@@ -148,52 +208,142 @@ fn store(cache: &DnsCache, host: String, addresses: Vec<SocketAddr>) {
     cache.insert(host, (Instant::now(), addresses));
 }
 
-impl reqwest::dns::Resolve for PublicDnsResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
-        let cache = Arc::clone(&self.cache);
-        Box::pin(async move {
-            if let Some(addresses) = cached(&cache, &host) {
-                return Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs);
-            }
-            let addresses = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|address| is_public_address(address.ip()))
-                .collect::<Vec<SocketAddr>>();
-            if addresses.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "upstream resolves only to prohibited addresses",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            store(&cache, host, addresses.clone());
-            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
-        })
+impl PublicDnsResolver {
+    async fn resolve(&self, host: String) -> std::io::Result<std::vec::IntoIter<SocketAddr>> {
+        if let Some(addresses) = cached(&self.cache, &host) {
+            return Ok(addresses.into_iter());
+        }
+        let addresses = tokio::net::lookup_host((host.as_str(), 0))
+            .await?
+            .filter(|address| is_public_address(address.ip()))
+            .collect::<Vec<SocketAddr>>();
+        if addresses.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "upstream resolves only to prohibited addresses",
+            ));
+        }
+        store(&self.cache, host, addresses.clone());
+        Ok(addresses.into_iter())
     }
 }
 
-pub fn client() -> reqwest::Client {
-    // reqwest takes rustls without a provider of its own, so it reads the
-    // process default — and panics with "No provider set" if there is none.
-    // `main` installs one, but depending on that is depending on call order:
-    // under `cargo test` there is no `main`, and whether this worked came down
-    // to which test happened to run first. Already installed is the common
-    // case and the error for it is the one thing being discarded here.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+#[derive(Clone)]
+enum Resolver {
+    Public(PublicDnsResolver),
+    Plain,
+}
 
-    reqwest::Client::builder()
-        .no_proxy()
-        // A redirect to a private address would walk straight around the
-        // resolver guard, so upstream redirects are returned to the client.
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
+impl Service<Name> for Resolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let host = name.as_str().to_string();
+        match self {
+            Resolver::Public(resolver) => {
+                let resolver = resolver.clone();
+                Box::pin(async move { resolver.resolve(host).await })
+            }
+            Resolver::Plain => Box::pin(async move {
+                tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map(Iterator::collect::<Vec<_>>)
+                    .map(Vec::into_iter)
+            }),
+        }
+    }
+}
+
+/// The two clients an edge forwards with, and the rule for choosing one.
+///
+/// Separate clients rather than one client and a per-request bypass: the
+/// address filter lives in the connector, so there is no way to disarm it for
+/// one request without disarming it for the pool. Keeping the guarded client
+/// unmodified means the default path is exactly what it was, and an upstream
+/// reaches the unguarded one only by carrying an `internal` flag an
+/// administrator wrote.
+pub struct Clients {
+    public: HyperClient,
+    internal: HyperClient,
+}
+
+type BoxError = Box<dyn StdError + Send + Sync>;
+type Connector = HttpsConnector<HttpConnector<Resolver>>;
+type HyperClient = Client<Connector, ProxyBody>;
+
+impl Clients {
+    pub fn new() -> Clients {
+        // Tests have no startup path, and connector construction must not depend
+        // on which test happened to install the process provider first.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        Clients {
+            public: build(Resolver::Public(PublicDnsResolver::new()), false),
+            internal: build(Resolver::Plain, true),
+        }
+    }
+
+    fn for_upstream(&self, upstream: &Upstream) -> &HyperClient {
+        if upstream.internal {
+            &self.internal
+        } else {
+            &self.public
+        }
+    }
+}
+
+impl Default for Clients {
+    fn default() -> Clients {
+        Clients::new()
+    }
+}
+
+fn build(resolver: Resolver, internal: bool) -> HyperClient {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut http = HttpConnector::new_with_resolver(resolver);
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    let connector = HttpsConnectorBuilder::new().with_tls_config(tls);
+    let connector = if internal {
+        connector.https_or_http()
+    } else {
+        connector.https_only()
+    }
+    .enable_http1()
+    .enable_http2()
+    .wrap_connector(http);
+
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        // naru always writes Host after discarding the client's value. Hyper's
+        // fallback would only hash the map again to find it already present.
+        .set_host(false)
+        .pool_timer(TokioTimer::new())
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-        .dns_resolver(Arc::new(PublicDnsResolver::new()))
-        .build()
-        .expect("static reverse-proxy client settings are valid")
+        // Hyper's client defaults are sized for a client that is not also a
+        // server: 5 MiB of connection window, 2 MiB per stream, and 1 MiB of
+        // send buffer per stream. An origin response lands on the same box
+        // already holding the downstream connection that asked for it, so the
+        // upstream side gets the same window the listener hands out.
+        .http2_initial_connection_window_size(crate::listen::H2_FLOW_CONTROL_WINDOW)
+        .http2_initial_stream_window_size(crate::listen::H2_FLOW_CONTROL_WINDOW)
+        .http2_max_send_buf_size(H2_MAX_SEND_BUF);
+    // Hyper returns redirects as ordinary responses and never follows them.
+    builder.build(connector)
 }
+
+/// Outbound buffering per upstream HTTP/2 stream, against hyper's 1 MiB.
+const H2_MAX_SEND_BUF: usize = 64 * 1024;
 
 /// Bounds applied to one forwarded exchange.
 #[derive(Debug, Clone, Copy)]
@@ -203,16 +353,144 @@ pub struct ProxyLimits {
     pub max_response_headers: u64,
 }
 
+#[derive(Default)]
+struct ProxyBody {
+    inner: Option<UnsyncBoxBody<bytes::Bytes, BoxError>>,
+}
+
+impl ProxyBody {
+    fn streaming<B>(body: B) -> Self
+    where
+        B: Body<Data = bytes::Bytes> + Send + 'static,
+        B::Error: StdError + Send + Sync + 'static,
+    {
+        let body = body
+            .map_err(|error| Box::new(RequestBodyFailure(error.to_string())) as BoxError)
+            .boxed_unsync();
+        ProxyBody { inner: Some(body) }
+    }
+}
+
+impl Body for ProxyBody {
+    type Data = bytes::Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.inner
+            .as_mut()
+            .map_or(Poll::Ready(None), |body| Pin::new(body).poll_frame(cx))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner
+            .as_ref()
+            .map_or_else(|| Empty::<bytes::Bytes>::new().size_hint(), Body::size_hint)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct RequestBodyFailure(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("upstream timed out")]
+struct ResponseTimedOut;
+
+pub(crate) struct DeadlineBody<B> {
+    inner: B,
+    timeout: Pin<Box<tokio::time::Sleep>>,
+    timed_out: bool,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl<B> DeadlineBody<B> {
+    fn new(inner: B, deadline: tokio::time::Instant) -> Self {
+        DeadlineBody {
+            inner,
+            timeout: Box::pin(tokio::time::sleep_until(deadline)),
+            timed_out: false,
+            _permit: None,
+        }
+    }
+
+    pub(crate) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        self._permit = Some(permit);
+        self
+    }
+}
+
+impl<B> Body for DeadlineBody<B>
+where
+    B: Body<Data = bytes::Bytes> + Unpin,
+    B::Error: StdError + Send + Sync + 'static,
+{
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.timed_out {
+            return Poll::Ready(None);
+        }
+        loop {
+            if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
+                match frame {
+                    Some(Ok(frame)) if frame.is_data() => {
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
+                    // The old DataStream relay intentionally discarded
+                    // trailers. Keep that behavior while removing the adapter.
+                    Some(Ok(_)) => continue,
+                    Some(Err(error)) => {
+                        return Poll::Ready(Some(Err(std::io::Error::other(error))));
+                    }
+                    None => return Poll::Ready(None),
+                }
+            }
+            break;
+        }
+        if self.timeout.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.timed_out = true;
+        Poll::Ready(Some(Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            ResponseTimedOut,
+        ))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.timed_out || self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+pub(crate) type UpstreamBody = DeadlineBody<Incoming>;
+pub(crate) type UpstreamResponse = http::Response<UpstreamBody>;
+
 /// Forward one request upstream. The caller holds the upstream's concurrency
 /// permit for as long as the response body streams.
 pub async fn forward<B>(
-    client: &reqwest::Client,
+    clients: &Clients,
     body: B,
-    headers: &HeaderMap,
+    mut headers: HeaderMap,
+    forwarded_for: http::HeaderValue,
     request: &Request,
     route: &crate::route::Route,
     limits: ProxyLimits,
-) -> Result<reqwest::Response, ProxyError>
+) -> Result<UpstreamResponse, ProxyError>
 where
     B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
     B::Error: std::error::Error + Send + Sync + 'static,
@@ -228,47 +506,104 @@ where
         return Err(ProxyError::BodyTooLarge);
     }
 
-    let url = upstream_url(
+    let uri = upstream_uri(
         upstream,
         route.matcher.prefix(),
         &request.path,
         request.query.as_deref(),
     )?;
-    validate_upstream_host(&url)?;
 
-    let nominated = connection_nominated_headers(headers);
-    let mut headers = headers
-        .iter()
-        .filter(|(name, _)| {
-            !is_hop_by_hop(name)
-                && !nominated.contains(*name)
-                && *name != header::HOST
-                && !is_forwarding_header(name)
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect::<HeaderMap>();
+    let original_host = filter_request_headers(&mut headers);
     crate::apply_header_mutations(&mut headers, &route.request_headers);
-    let mut outbound = client
-        .request(request.method.clone(), url)
-        .timeout(upstream.timeout);
-    for (name, value) in &headers {
-        outbound = outbound.header(name, value);
-    }
 
     let client_authority = request.host.authority();
-    if upstream.preserve_host {
-        outbound = outbound.header(header::HOST, &client_authority);
-    }
+    let client_authority = match original_host {
+        Some(value) if value.as_bytes() == client_authority.as_bytes() => value,
+        _ => http::HeaderValue::from_str(client_authority.as_ref())
+            .map_err(|_| ProxyError::BadUrl)?,
+    };
+    headers.insert(
+        header::HOST,
+        if upstream.preserve_host {
+            client_authority.clone()
+        } else {
+            upstream.authority_header.clone()
+        },
+    );
     // Forwarding headers are rewritten, never appended to: the client's own
     // values are attacker-controlled and must not reach the origin.
-    outbound = outbound
-        .header("x-forwarded-for", request.peer.to_string())
-        .header("x-forwarded-proto", "https")
-        .header("x-forwarded-host", client_authority)
-        .header("via", "1.1 naru");
+    headers.insert(X_FORWARDED_FOR, forwarded_for);
+    headers.insert(X_FORWARDED_PROTO, http::HeaderValue::from_static("https"));
+    headers.insert(X_FORWARDED_HOST, client_authority);
+    headers.insert(VIA, http::HeaderValue::from_static("1.1 naru"));
 
-    let oversized = Arc::new(AtomicBool::new(false));
-    let tripped = Arc::clone(&oversized);
+    let mut outbound = http::Request::new(ProxyBody::default());
+    *outbound.method_mut() = request.method.clone();
+    *outbound.uri_mut() = uri;
+    *outbound.headers_mut() = headers;
+
+    // A request with no body needs none of the machinery below. Most proxied
+    // requests are GETs, and each one was allocating an `Arc<AtomicBool>` and
+    // building a three-layer stream adapter to bound a body that has no bytes
+    // to bound. Decided from the body's own state rather than the method, so a
+    // bodyless POST takes the same path and a chunked GET does not.
+    let oversized = if body.is_end_stream() || body.size_hint().exact() == Some(0) {
+        None
+    } else {
+        let oversized = Arc::new(AtomicBool::new(false));
+        *outbound.body_mut() = bounded_body(body, max_body_bytes, Arc::clone(&oversized));
+        Some(oversized)
+    };
+
+    let deadline = tokio::time::Instant::now() + upstream.timeout;
+    let response =
+        match tokio::time::timeout_at(deadline, clients.for_upstream(upstream).request(outbound))
+            .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                if oversized
+                    .as_deref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
+                    return Err(ProxyError::BodyTooLarge);
+                }
+                return Err(classify(&error));
+            }
+            Err(_) => {
+                return Err(
+                    if oversized
+                        .as_deref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                    {
+                        ProxyError::BodyTooLarge
+                    } else {
+                        ProxyError::Timeout
+                    },
+                );
+            }
+        };
+    let header_bytes = response
+        .headers()
+        .iter()
+        .try_fold(0u64, |total, (name, value)| {
+            total
+                .checked_add(name.as_str().len() as u64)
+                .and_then(|size| size.checked_add(value.as_bytes().len() as u64))
+        });
+    if response.headers().len() as u64 > limits.max_response_headers
+        || header_bytes.is_none_or(|size| size > limits.max_response_header_bytes)
+    {
+        return Err(ProxyError::ResponseHeadersTooLarge);
+    }
+    Ok(response.map(|body| UpstreamBody::new(body, deadline)))
+}
+
+fn bounded_body<B>(body: B, max_body_bytes: u64, tripped: Arc<AtomicBool>) -> ProxyBody
+where
+    B: Body<Data = bytes::Bytes> + Send + 'static,
+    B::Error: StdError + Send + Sync + 'static,
+{
     let mut received = 0u64;
     let bounded = body.into_data_stream().map(move |result| {
         let bytes = result.map_err(std::io::Error::other)?;
@@ -283,36 +618,12 @@ where
             Ok(bytes)
         }
     });
-
-    let response = outbound
-        .body(reqwest::Body::wrap_stream(bounded))
-        .send()
-        .await
-        .map_err(|error| {
-            if oversized.load(Ordering::SeqCst) {
-                ProxyError::BodyTooLarge
-            } else {
-                classify(&error)
-            }
-        })?;
-
-    let header_bytes = response
-        .headers()
-        .iter()
-        .try_fold(0u64, |total, (name, value)| {
-            total
-                .checked_add(name.as_str().len() as u64)
-                .and_then(|size| size.checked_add(value.as_bytes().len() as u64))
-        });
-    if response.headers().len() as u64 > limits.max_response_headers
-        || header_bytes.is_none_or(|size| size > limits.max_response_header_bytes)
-    {
-        return Err(ProxyError::ResponseHeadersTooLarge);
-    }
-    Ok(response)
+    ProxyBody::streaming(http_body_util::StreamBody::new(
+        bounded.map(|result| result.map(Frame::data)),
+    ))
 }
 
-fn validate_upstream_host(url: &url::Url) -> Result<(), ProxyError> {
+pub(crate) fn validate_upstream_host(url: &url::Url) -> Result<(), ProxyError> {
     match url.host().ok_or(ProxyError::BadUrl)? {
         url::Host::Ipv4(address) if !is_public_v4(address) => Err(ProxyError::ProhibitedAddress),
         url::Host::Ipv6(address) if !is_public_v6(address) => Err(ProxyError::ProhibitedAddress),
@@ -320,19 +631,31 @@ fn validate_upstream_host(url: &url::Url) -> Result<(), ProxyError> {
     }
 }
 
-/// Build the upstream URL: the upstream's base path, then the request path with
-/// the matched prefix optionally removed.
-pub fn upstream_url(
+const UPSTREAM_PATH: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'<')
+    .add(b'>')
+    .add(b'`')
+    .add(b'#')
+    .add(b'?')
+    .add(b'{')
+    .add(b'}')
+    .add(b'\\');
+const UPSTREAM_QUERY: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'<')
+    .add(b'>')
+    .add(b'\'');
+
+pub fn upstream_uri(
     upstream: &Upstream,
     matched_prefix: &str,
     request_path: &str,
     query: Option<&str>,
-) -> Result<url::Url, ProxyError> {
-    let mut url = upstream.url.clone();
-    if url.scheme() != "https" || url.host_str().is_none() {
-        return Err(ProxyError::BadUrl);
-    }
-
+) -> Result<http::Uri, ProxyError> {
     let forwarded = if upstream.strip_prefix && !matched_prefix.is_empty() {
         request_path
             .strip_prefix(matched_prefix)
@@ -349,8 +672,53 @@ pub fn upstream_url(
     // cross-layer disagreement canonicalization exists to prevent. The
     // upstream's own base path is configuration already in wire form, so it is
     // left alone.
-    let forwarded = forwarded.replace('%', "%25");
+    let mut path = String::with_capacity(
+        upstream.base_path.len() + forwarded.len() + query.map_or(0, |query| query.len() + 1),
+    );
+    path.push_str(&upstream.base_path);
+    for piece in forwarded.split_inclusive('%') {
+        if let Some(before) = piece.strip_suffix('%') {
+            path.extend(utf8_percent_encode(before, UPSTREAM_PATH));
+            path.push_str("%25");
+        } else {
+            path.extend(utf8_percent_encode(piece, UPSTREAM_PATH));
+        }
+    }
+    if let Some(query) = query {
+        path.push('?');
+        path.extend(utf8_percent_encode(query, UPSTREAM_QUERY));
+    }
 
+    let mut parts = http::uri::Parts::default();
+    parts.scheme = Some(upstream.scheme.clone());
+    parts.authority = Some(upstream.authority.clone());
+    parts.path_and_query = Some(PathAndQuery::try_from(path).map_err(|_| ProxyError::BadUrl)?);
+    http::Uri::from_parts(parts).map_err(|_| ProxyError::BadUrl)
+}
+
+#[cfg(test)]
+fn upstream_url(
+    upstream: &Upstream,
+    matched_prefix: &str,
+    request_path: &str,
+    query: Option<&str>,
+) -> Result<url::Url, ProxyError> {
+    let mut url = upstream.url.clone();
+    let scheme_ok = url.scheme() == "https" || (upstream.internal && url.scheme() == "http");
+    if !scheme_ok || url.host_str().is_none() {
+        return Err(ProxyError::BadUrl);
+    }
+
+    let forwarded = if upstream.strip_prefix && !matched_prefix.is_empty() {
+        request_path
+            .strip_prefix(matched_prefix)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .unwrap_or(request_path)
+    } else {
+        request_path
+    };
+    let forwarded = if forwarded.is_empty() { "/" } else { forwarded };
+    let forwarded = forwarded.replace('%', "%25");
     let base = url.path().trim_end_matches('/');
     let joined = if base.is_empty() {
         forwarded
@@ -364,29 +732,69 @@ pub fn upstream_url(
     Ok(url)
 }
 
-/// Response headers safe to relay: hop-by-hop, `Connection`-nominated, and
-/// server-owned headers are dropped so the origin cannot dictate them.
-pub fn filtered_response_headers(headers: &HeaderMap) -> Vec<(HeaderName, http::HeaderValue)> {
-    let nominated = connection_nominated_headers(headers);
-    headers
-        .iter()
-        .filter(|(name, _)| {
-            !is_hop_by_hop(name)
-                && !is_server_owned_response_header(name)
-                && !nominated.contains(*name)
+/// Drop headers an origin is not allowed to relay, retaining the upstream
+/// map's allocation and every surviving name and value. A normal map has far
+/// more survivors than rejects, so scanning once and hashing only the rejected
+/// names moves fewer entries than rebuilding the survivors.
+pub(crate) fn filter_response_headers(headers: &mut HeaderMap) {
+    let nominated = connection_nominated(headers);
+    let removed = headers
+        .keys()
+        .filter(|name| {
+            is_hop_by_hop(name) || is_server_owned_response_header(name) || nominated.contains(name)
         })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+        .cloned()
+        .collect::<Vec<_>>();
+    for name in removed {
+        headers.remove(name);
+    }
 }
 
-fn connection_nominated_headers(headers: &HeaderMap) -> HashSet<HeaderName> {
-    headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
-        .collect()
+/// Match nominations to names the parser already accepted, so an attacker
+/// cannot make this path parse and allocate a fresh name for every token.
+fn connection_nominated(headers: &HeaderMap) -> Vec<HeaderName> {
+    let mut nominated = Vec::new();
+    for value in headers.get_all(header::CONNECTION) {
+        if let Ok(value) = value.to_str() {
+            for token in value.split(',').map(str::trim) {
+                if !token.eq_ignore_ascii_case(header::CONNECTION.as_str())
+                    && let Some(name) = headers
+                        .keys()
+                        .find(|name| token.eq_ignore_ascii_case(name.as_str()))
+                        .cloned()
+                    && !nominated.contains(&name)
+                {
+                    nominated.push(name);
+                }
+            }
+        }
+    }
+    nominated
+}
+
+fn filter_request_headers(headers: &mut HeaderMap) -> Option<http::HeaderValue> {
+    let nominated = connection_nominated(headers);
+    // Host is normally the only rejected name. Selecting it in one scan avoids
+    // hashing every forbidden name merely to learn that it was absent.
+    let removed = headers
+        .keys()
+        .filter(|name| {
+            **name == header::HOST
+                || is_hop_by_hop(name)
+                || is_forwarding_header(name)
+                || nominated.contains(name)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut host = None;
+    for name in removed {
+        let nominated = nominated.contains(&name);
+        let value = headers.remove(&name);
+        if name == header::HOST && !nominated {
+            host = value;
+        }
+    }
+    host
 }
 
 pub(crate) fn is_forwarding_header(name: &HeaderName) -> bool {
@@ -472,15 +880,95 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::HttpVersion;
+    use crate::route::{Matcher, Route};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn upstream(url: &str, strip_prefix: bool) -> Upstream {
         Upstream::new(
             url::Url::parse(url).unwrap(),
+            false,
             strip_prefix,
             false,
             Duration::from_secs(30),
             8,
         )
+    }
+
+    fn internal_upstream(url: &str) -> Upstream {
+        Upstream::new(
+            url::Url::parse(url).unwrap(),
+            true,
+            false,
+            false,
+            Duration::from_secs(30),
+            8,
+        )
+    }
+
+    fn request() -> Request {
+        Request {
+            method: http::Method::POST,
+            version: HttpVersion::Http11,
+            host: crate::canonical::Host::new("client.example", None),
+            path: "/upload".to_string(),
+            query: None,
+        }
+    }
+
+    fn route_for(url: &str, timeout: Duration) -> Route {
+        Route {
+            matcher: Matcher::parse("/*").unwrap(),
+            upstream: Arc::new(Upstream::new(
+                url::Url::parse(url).unwrap(),
+                true,
+                false,
+                false,
+                timeout,
+                8,
+            )),
+            request_headers: Arc::new(Vec::new()),
+        }
+    }
+
+    fn limits(max_body_bytes: u64) -> ProxyLimits {
+        ProxyLimits {
+            max_body_bytes,
+            max_response_header_bytes: 16_384,
+            max_response_headers: 100,
+        }
+    }
+
+    fn proxy_error(result: Result<UpstreamResponse, ProxyError>) -> ProxyError {
+        match result {
+            Err(error) => error,
+            Ok(_) => panic!("forwarding unexpectedly succeeded"),
+        }
+    }
+
+    /// The flag is the only thing that admits a plaintext or private origin,
+    /// and it must not leak into the upstream it was not set on.
+    #[test]
+    fn plaintext_and_private_origins_need_the_internal_flag() {
+        assert!(matches!(
+            upstream_url(&upstream("http://origin:8080", false), "", "/a", None),
+            Err(ProxyError::BadUrl)
+        ));
+        assert_eq!(
+            upstream_url(&internal_upstream("http://origin:8080"), "", "/a", None)
+                .unwrap()
+                .as_str(),
+            "http://origin:8080/a"
+        );
+        // An internal upstream still may not be a public plaintext origin by
+        // accident: nothing here rewrites the scheme, so an operator naming
+        // `http://origin.example` gets exactly what they asked for. The check
+        // that matters is the one below — the address guard is skipped only for
+        // the flagged upstream.
+        assert!(matches!(
+            validate_upstream_host(&url::Url::parse("http://127.0.0.1/").unwrap()),
+            Err(ProxyError::ProhibitedAddress)
+        ));
     }
 
     #[test]
@@ -519,6 +1007,89 @@ mod tests {
             .as_str(),
             "https://origin.example/"
         );
+    }
+
+    #[test]
+    fn precomputed_uri_agrees_with_the_previous_url_builder() {
+        let cases = [
+            ("https://origin.example", false, "", "/", None),
+            ("https://origin.example/", false, "", "", None),
+            (
+                "https://origin.example",
+                false,
+                "",
+                "/empty-query",
+                Some(""),
+            ),
+            (
+                "https://origin.example/v1",
+                false,
+                "",
+                "/users",
+                Some("page=2&sort=asc"),
+            ),
+            ("https://origin.example/v1/", false, "", "/users", None),
+            (
+                "https://origin.example/base",
+                false,
+                "",
+                "/x/%2F..%2F",
+                None,
+            ),
+            (
+                "https://origin.example/base/",
+                false,
+                "",
+                "/a b/é",
+                Some("name=o'hara"),
+            ),
+            (
+                "https://origin.example/v1",
+                true,
+                "/api",
+                "/api/users",
+                Some("page=2"),
+            ),
+            ("https://origin.example/v1/", true, "/api", "/api", None),
+            (
+                "https://origin.example/v1",
+                true,
+                "/api",
+                "/apix/users",
+                None,
+            ),
+            ("https://origin.example/v1", true, "", "/users", None),
+        ];
+
+        for (url, strip_prefix, matched_prefix, request_path, query) in cases {
+            let upstream = upstream(url, strip_prefix);
+            let previous = upstream_url(&upstream, matched_prefix, request_path, query).unwrap();
+            let precomputed = upstream_uri(&upstream, matched_prefix, request_path, query).unwrap();
+            assert_eq!(
+                precomputed.to_string(),
+                previous.as_str(),
+                "{url} {request_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn precomputed_host_header_agrees_with_the_upstream_uri_authority() {
+        for url in [
+            "https://origin.example",
+            "https://origin.example:8443/base",
+            "http://127.0.0.1:8080",
+            "https://[2606:4700:4700::1111]:8443",
+        ] {
+            let upstream = if url.starts_with("http://") {
+                internal_upstream(url)
+            } else {
+                upstream(url, false)
+            };
+            let uri = upstream_uri(&upstream, "", "/path", None).unwrap();
+            let expected = http::HeaderValue::from_str(uri.authority().unwrap().as_str()).unwrap();
+            assert_eq!(upstream.authority_header, expected, "{url}");
+        }
     }
 
     /// naru matched "%2F..%2F" as one literal segment. Forwarding it raw would
@@ -592,6 +1163,200 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn resolver_refuses_a_hostname_that_resolves_only_to_private_addresses() {
+        let error = PublicDnsResolver::new()
+            .resolve("localhost".to_string())
+            .await
+            .expect_err("localhost must not reach the public connector");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn deadline_body_reports_timeout_at_the_exchange_deadline() {
+        let pending = http_body_util::StreamBody::new(futures_util::stream::pending::<
+            Result<Frame<bytes::Bytes>, std::io::Error>,
+        >());
+        let mut body = DeadlineBody::new(
+            pending,
+            tokio::time::Instant::now() + Duration::from_millis(10),
+        );
+        let error = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<ResponseTimedOut>())
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_deadline_still_expires_mid_response_body() {
+        let frames = futures_util::stream::iter([Ok::<_, std::io::Error>(Frame::data(
+            bytes::Bytes::from_static(b"first"),
+        ))])
+        .chain(futures_util::stream::pending());
+        let mut body = DeadlineBody::new(
+            http_body_util::StreamBody::new(frames),
+            tokio::time::Instant::now() + Duration::from_millis(10),
+        );
+
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            "first"
+        );
+        assert_eq!(
+            body.frame().await.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[tokio::test]
+    async fn deadline_body_matches_data_stream_and_holds_the_permit() {
+        fn frames() -> impl futures_util::Stream<Item = Result<Frame<bytes::Bytes>, std::io::Error>>
+        {
+            let mut trailers = HeaderMap::new();
+            trailers.append("x-trailer", http::HeaderValue::from_static("one"));
+            trailers.append("x-trailer", http::HeaderValue::from_static("two"));
+            futures_util::stream::iter([
+                Ok(Frame::data(bytes::Bytes::new())),
+                Ok(Frame::data(bytes::Bytes::from_static(b"payload"))),
+                Ok(Frame::trailers(trailers)),
+            ])
+        }
+
+        let reference = http_body_util::StreamBody::new(frames())
+            .into_data_stream()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .await;
+
+        let upstream = internal_upstream("http://127.0.0.1:8080");
+        let permit = upstream.try_acquire().unwrap();
+        assert_eq!(upstream.available(), 7);
+        let mut actual = DeadlineBody::new(
+            http_body_util::StreamBody::new(frames()),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .with_permit(permit);
+        let mut data = Vec::new();
+        while let Some(frame) = actual.frame().await {
+            data.push(frame.unwrap().into_data().unwrap());
+        }
+        assert_eq!(data, reference);
+        assert_eq!(upstream.available(), 7);
+        drop(actual);
+        assert_eq!(upstream.available(), 8);
+    }
+
+    #[tokio::test]
+    async fn streaming_body_limit_trips_before_the_oversized_frame_is_sent() {
+        let body =
+            http_body_util::StreamBody::new(futures_util::stream::iter([Ok::<_, std::io::Error>(
+                Frame::data(bytes::Bytes::from_static(b"12345")),
+            )]));
+        let tripped = Arc::new(AtomicBool::new(false));
+        let mut bounded = bounded_body(body, 4, Arc::clone(&tripped));
+        assert!(bounded.frame().await.unwrap().is_err());
+        assert!(tripped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn declared_body_limit_stays_a_413() {
+        let route = route_for("http://127.0.0.1:1", Duration::from_secs(1));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, http::HeaderValue::from_static("5"));
+        let error = proxy_error(
+            forward(
+                &Clients::new(),
+                Empty::<bytes::Bytes>::new(),
+                headers,
+                http::HeaderValue::from_static("203.0.113.9"),
+                &request(),
+                &route,
+                limits(4),
+            )
+            .await,
+        );
+        assert!(matches!(error, ProxyError::BodyTooLarge));
+        assert_eq!(error.status(), 413);
+    }
+
+    #[test]
+    fn error_classification_preserves_timeout_connect_body_and_other() {
+        #[derive(Debug)]
+        struct Wrapped(Box<dyn StdError + Send + Sync>);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("wrapped")
+            }
+        }
+        impl StdError for Wrapped {
+            fn source(&self) -> Option<&(dyn StdError + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+
+        let timeout = Wrapped(Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        let timeout = classify_error(&timeout, true);
+        assert!(matches!(timeout, ProxyError::Timeout));
+        assert_eq!(timeout.status(), 504);
+
+        let connect = Wrapped(Box::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        )));
+        assert!(matches!(
+            classify_error(&connect, true),
+            ProxyError::Connect(_)
+        ));
+
+        let body = Wrapped(Box::new(RequestBodyFailure("read failed".to_string())));
+        assert!(matches!(
+            classify_error(&body, false),
+            ProxyError::RequestBody(_)
+        ));
+
+        let other = Wrapped(Box::new(std::fmt::Error));
+        assert!(matches!(
+            classify_error(&other, false),
+            ProxyError::Upstream(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_response_is_classified_as_response() {
+        let (client_io, mut origin_io) = tokio::io::duplex(1024);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake::<
+            _,
+            Empty<bytes::Bytes>,
+        >(hyper_util::rt::TokioIo::new(client_io))
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        tokio::spawn(async move {
+            let mut request = [0u8; 1024];
+            let _ = origin_io.read(&mut request).await;
+            origin_io.write_all(b"HTTP/1.1 nope\r\n\r\n").await.unwrap();
+        });
+
+        let error = sender
+            .send_request(
+                http::Request::builder()
+                    .uri("/")
+                    .body(Empty::<bytes::Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            classify_error(&error, false),
+            ProxyError::Response(_)
+        ));
+    }
+
     #[test]
     fn recovers_the_resolver_refusal_from_a_wrapped_connect_error() {
         #[derive(Debug)]
@@ -619,6 +1384,188 @@ mod tests {
         assert!(!refused_by_resolver(&down));
     }
 
+    fn straightforward_filtered_response_headers(headers: &HeaderMap) -> HeaderMap {
+        let mut filtered = HeaderMap::with_capacity(headers.len());
+        for (name, value) in headers {
+            let nominated = headers
+                .get_all(header::CONNECTION)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .any(|token| token.trim().eq_ignore_ascii_case(name.as_str()));
+            if !is_hop_by_hop(name) && !is_server_owned_response_header(name) && !nominated {
+                filtered.append(name, value.clone());
+            }
+        }
+        filtered
+    }
+
+    fn straightforward_filtered_request_headers(
+        headers: &HeaderMap,
+    ) -> (HeaderMap, Option<http::HeaderValue>) {
+        let mut filtered = HeaderMap::with_capacity(headers.len());
+        let host_nominated = headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|token| token.trim().eq_ignore_ascii_case(header::HOST.as_str()));
+        for (name, value) in headers {
+            let nominated = headers
+                .get_all(header::CONNECTION)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .any(|token| token.trim().eq_ignore_ascii_case(name.as_str()));
+            if !is_hop_by_hop(name)
+                && !nominated
+                && name != header::HOST
+                && !is_forwarding_header(name)
+            {
+                filtered.append(name, value.clone());
+            }
+        }
+        let host = (!host_nominated)
+            .then(|| headers.get(header::HOST).cloned())
+            .flatten();
+        (filtered, host)
+    }
+
+    #[test]
+    fn selective_filters_match_rebuilds_for_typical_ten_header_maps() {
+        let mut request = HeaderMap::new();
+        for (name, value) in [
+            ("host", "client.example"),
+            ("accept", "*/*"),
+            ("accept-encoding", "gzip"),
+            ("cache-control", "no-cache"),
+            ("cookie", "session=one"),
+            ("if-none-match", "abc"),
+            ("referer", "https://client.example/"),
+            ("sec-fetch-mode", "navigate"),
+            ("user-agent", "benchmark"),
+            ("x-request-id", "one"),
+        ] {
+            request.insert(name, http::HeaderValue::from_static(value));
+        }
+        let (expected, expected_host) = straightforward_filtered_request_headers(&request);
+        let host = filter_request_headers(&mut request);
+        assert_eq!(request, expected);
+        assert_eq!(host, expected_host);
+
+        let mut response = HeaderMap::new();
+        for (name, value) in [
+            ("server", "origin"),
+            ("date", "Mon, 24 Aug 2026 00:00:00 GMT"),
+            ("cache-control", "public"),
+            ("content-encoding", "gzip"),
+            ("content-language", "en"),
+            ("content-length", "0"),
+            ("content-type", "text/plain"),
+            ("etag", "abc"),
+            ("last-modified", "Mon, 24 Aug 2026 00:00:00 GMT"),
+            ("vary", "accept-encoding"),
+        ] {
+            response.insert(name, http::HeaderValue::from_static(value));
+        }
+        let expected = straightforward_filtered_response_headers(&response);
+        filter_response_headers(&mut response);
+        assert_eq!(response, expected);
+    }
+
+    fn awkward_header_maps() -> Vec<HeaderMap> {
+        let mut duplicates = HeaderMap::new();
+        duplicates.append("x-keep", http::HeaderValue::from_static(""));
+        duplicates.append("x-keep", http::HeaderValue::from_static("second"));
+
+        let mut absent = HeaderMap::new();
+        absent.insert(
+            header::CONNECTION,
+            http::HeaderValue::from_static("x-not-present"),
+        );
+        absent.insert("x-keep", http::HeaderValue::from_static("yes"));
+
+        let mut malformed = HeaderMap::new();
+        malformed.append(
+            header::CONNECTION,
+            http::HeaderValue::from_static("connection, bad token, x-remove"),
+        );
+        malformed.append(
+            header::CONNECTION,
+            http::HeaderValue::from_static("x-second-remove"),
+        );
+        malformed.insert("x-remove", http::HeaderValue::from_static("first"));
+        malformed.insert("x-second-remove", http::HeaderValue::from_static("second"));
+        malformed.insert("x-keep", http::HeaderValue::from_static("yes"));
+
+        let mut empty = HeaderMap::new();
+        empty.insert(header::CONNECTION, http::HeaderValue::from_static(""));
+        empty.insert("x-empty", http::HeaderValue::from_static(""));
+
+        let mut mixed_case = HeaderMap::new();
+        mixed_case.insert(
+            header::CONNECTION,
+            http::HeaderValue::from_static("X-ReMoVe, X-NoT-PrEsEnT"),
+        );
+        mixed_case.insert("x-remove", http::HeaderValue::from_static("secret"));
+        mixed_case.insert("x-keep", http::HeaderValue::from_static("yes"));
+
+        let mut host_nominated = HeaderMap::new();
+        host_nominated.insert(
+            header::CONNECTION,
+            http::HeaderValue::from_static("Host, x-remove"),
+        );
+        host_nominated.insert("x-remove", http::HeaderValue::from_static("secret"));
+
+        let mut opaque_connection = HeaderMap::new();
+        opaque_connection.insert(
+            header::CONNECTION,
+            http::HeaderValue::from_bytes(b"x-remove, \xff").unwrap(),
+        );
+        opaque_connection.insert("x-remove", http::HeaderValue::from_static("kept"));
+
+        vec![
+            HeaderMap::new(),
+            duplicates,
+            absent,
+            malformed,
+            empty,
+            mixed_case,
+            host_nominated,
+            opaque_connection,
+        ]
+    }
+
+    #[test]
+    fn selective_response_filter_matches_straightforward_filter_on_awkward_inputs() {
+        for original in awkward_header_maps() {
+            let expected = straightforward_filtered_response_headers(&original);
+            let mut actual = original;
+            filter_response_headers(&mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn selective_request_filter_matches_straightforward_filter_on_awkward_inputs() {
+        for mut original in awkward_header_maps() {
+            original.insert(
+                header::HOST,
+                http::HeaderValue::from_static("client.example"),
+            );
+            original.insert("forwarded", http::HeaderValue::from_static("for=attacker"));
+            original.insert(
+                "x-forwarded-custom",
+                http::HeaderValue::from_static("attacker"),
+            );
+            let (expected, expected_host) = straightforward_filtered_request_headers(&original);
+            let mut actual = original;
+            let host = filter_request_headers(&mut actual);
+            assert_eq!(host, expected_host);
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn removes_hop_by_hop_nominated_and_server_owned_response_headers() {
         let mut headers = HeaderMap::new();
@@ -627,8 +1574,8 @@ mod tests {
         headers.insert(header::SERVER, "origin".parse().unwrap());
         headers.insert("alt-svc", "h3=\":443\"".parse().unwrap());
         headers.insert("x-keep", "yes".parse().unwrap());
-        let filtered = filtered_response_headers(&headers);
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].0, "x-keep");
+        filter_response_headers(&mut headers);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers.get("x-keep").unwrap(), "yes");
     }
 }

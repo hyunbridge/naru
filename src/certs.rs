@@ -7,6 +7,7 @@
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use rustls_pki_types::pem::PemObject;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -20,7 +21,7 @@ pub enum CertError {
     #[error("certificate for {host} covers {sans:?}, and must cover only {host}")]
     CoversOtherNames { host: String, sans: Vec<String> },
     #[error("PEM parse failed: {0}")]
-    Pem(#[from] std::io::Error),
+    Pem(#[from] rustls_pki_types::pem::Error),
     #[error("key does not match certificate: {0}")]
     Mismatch(String),
 }
@@ -39,10 +40,16 @@ pub enum CertError {
 #[derive(Debug)]
 pub struct DynamicCertResolver {
     /// Exact SNI name to certificate.
-    by_host: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+    by_host: RwLock<HashMap<String, InstalledCertificate>>,
     /// Challenge answers, shared with the serving path rather than kept here.
     /// Both kinds come from one set; see [`crate::acme::ChallengeAnswers`].
     challenges: Arc<crate::acme::ChallengeAnswers>,
+}
+
+#[derive(Debug)]
+struct InstalledCertificate {
+    key: Arc<CertifiedKey>,
+    not_after: u64,
 }
 
 impl DynamicCertResolver {
@@ -83,30 +90,32 @@ impl DynamicCertResolver {
             return Err(CertError::CoversOtherNames { host, sans });
         }
         let key = certified_key(cert_pem, key_pem)?;
-        self.by_host.write().unwrap().insert(host, Arc::new(key));
+        let not_after = {
+            let (_, leaf) = X509Certificate::from_der(&key.cert[0])
+                .map_err(|error| CertError::Mismatch(error.to_string()))?;
+            leaf.validity().not_after.timestamp().max(0) as u64
+        };
+        let installed = InstalledCertificate {
+            key: Arc::new(key),
+            not_after,
+        };
+        self.by_host.write().unwrap().insert(host, installed);
         Ok(())
     }
 
     /// Every installed host certificate's expiry, as `(host, not_after)` in
     /// epoch seconds, sorted by host.
     ///
-    /// Read back out of the certificate rather than recorded alongside it. The
-    /// certificate actually being served is what an operator needs the truth
-    /// about, and a parallel record is one more thing that can drift from it.
-    /// There are a handful of these and this runs on a metrics scrape.
+    /// Recorded in the same installed value as the certificate, so replacement
+    /// cannot update one without the other and a scrape need not parse DER while
+    /// holding the resolver's read lock.
     pub fn certificate_expiries(&self) -> Vec<(String, u64)> {
         let mut expiries: Vec<(String, u64)> = self
             .by_host
             .read()
             .unwrap()
             .iter()
-            .filter_map(|(host, key)| {
-                let (_, leaf) = X509Certificate::from_der(key.cert.first()?).ok()?;
-                Some((
-                    host.clone(),
-                    leaf.validity().not_after.timestamp().max(0) as u64,
-                ))
-            })
+            .map(|(host, installed)| (host.clone(), installed.not_after))
             .collect();
         expiries.sort();
         expiries
@@ -143,7 +152,7 @@ impl ResolvesServerCert for DynamicCertResolver {
             return None;
         };
         match self.by_host.read().unwrap().get(&name) {
-            Some(key) => Some(Arc::clone(key)),
+            Some(installed) => Some(Arc::clone(&installed.key)),
             None => {
                 tracing::debug!(sni = %name, "no certificate for this name; refusing the handshake");
                 None
@@ -154,12 +163,14 @@ impl ResolvesServerCert for DynamicCertResolver {
 
 pub(crate) fn certified_key(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, CertError> {
     let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_pem.as_bytes()).collect::<Result<_, _>>()?;
+        CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<_, _>>()?;
     if certs.is_empty() {
         return Err(CertError::NoCertificates);
     }
-    let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut key_pem.as_bytes())?.ok_or(CertError::NoPrivateKey)?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|error| match error {
+        rustls_pki_types::pem::Error::NoItemsFound => CertError::NoPrivateKey,
+        other => CertError::Pem(other),
+    })?;
     let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| CertError::Mismatch(e.to_string()))?;
     Ok(CertifiedKey::new(certs, signing))
@@ -171,6 +182,7 @@ pub(crate) fn certified_key(cert_pem: &str, key_pem: &str) -> Result<CertifiedKe
 /// offering: HTTP/1.1 does not exist over QUIC, and a TLS-ALPN-01 validation is
 /// a TCP handshake. That the certificates come from the same resolver is the
 /// point — a host activates once and is served over both transports.
+#[cfg(feature = "h3")]
 pub fn quic_server_config(resolver: Arc<DynamicCertResolver>) -> rustls::ServerConfig {
     let mut config =
         rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
@@ -274,7 +286,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(
-                rustls_pemfile::certs(&mut cert_pem.as_bytes())
+                CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                     .next()
                     .unwrap()
                     .unwrap(),
@@ -323,7 +335,7 @@ mod tests {
         let server = Arc::new(server_config(resolver));
 
         let mut roots = rustls::RootCertStore::empty();
-        let der = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+        let der = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
             .next()
             .unwrap()
             .unwrap();

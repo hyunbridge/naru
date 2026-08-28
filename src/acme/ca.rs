@@ -1,14 +1,9 @@
 //! The certificate authority, behind a seam naru's coordination can drive.
 //!
 //! RFC 8555 itself is `instant-acme`'s job. What stays here is the shape naru
-//! needs: an issuance that hands its challenges to the control plane before
+//! needs: an issuance that hands its challenges to Supabase before
 //! validation, and that finalizes with a CSR whose key naru generated and
 //! sealed first.
-//!
-//! naru previously implemented the protocol by hand. Running that against a
-//! real CA found a missing User-Agent, an authorization parser that rejected
-//! challenge types it did not use, and validity checking with no tolerance for
-//! clock skew — three defects a maintained client does not have.
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -100,6 +95,17 @@ pub trait CertificateAuthority: Send + Sync {
 pub struct Directory {
     pub url: String,
     pub ca_bundle_path: Option<std::path::PathBuf>,
+    /// The issuance profile to ask this CA for, if any. Free-form because the
+    /// names are the CA's, not ACME's: Let's Encrypt offers `classic`,
+    /// `tlsserver` and `shortlived`; Google Trust Services offers `minimal` and
+    /// `standard`. They do not mean the same things either — Let's Encrypt's
+    /// profiles change the validity period, Google's change what the leaf
+    /// carries. `None` takes whatever the CA issues by default.
+    ///
+    /// An unknown name is an error from the CA rather than a silent fallback,
+    /// which is the behaviour worth having: asking for 45-day certificates and
+    /// quietly getting 90-day ones is how a renewal window ends up wrong.
+    pub profile: Option<String>,
 }
 
 impl Directory {
@@ -144,10 +150,16 @@ pub async fn register(
             external.as_ref(),
         )
         .await
-        .context("register an ACME account")?;
+        .map_err(|error| not_a_directory(error, &directory.url))?;
 
     let serialized = serde_json::to_vec(&credentials).context("serialize account credentials")?;
-    Ok((Box::new(InstantAcme { account }), serialized))
+    Ok((
+        Box::new(InstantAcme {
+            account,
+            profile: directory.profile.clone(),
+        }),
+        serialized,
+    ))
 }
 
 /// Restore an account from previously sealed credentials.
@@ -161,12 +173,30 @@ pub async fn restore(
         .builder()?
         .from_credentials(credentials)
         .await
-        .context("restore the ACME account")?;
-    Ok(Box::new(InstantAcme { account }))
+        .map_err(|error| not_a_directory(error, &directory.url))?;
+    Ok(Box::new(InstantAcme {
+        account,
+        profile: directory.profile.clone(),
+    }))
+}
+
+/// Turn "the directory URL answered with something that is not a directory"
+/// into a sentence an operator can act on.
+///
+/// instant-acme fetches the directory while building an account, and a 404 can
+/// otherwise surface only as an unrelated deserialization failure.
+fn not_a_directory(error: instant_acme::Error, url: &str) -> anyhow::Error {
+    let rendered = error.to_string();
+    if rendered.contains("expected struct Directory") {
+        anyhow::anyhow!("{url} is not an ACME directory: {rendered}")
+    } else {
+        anyhow::Error::new(error).context("reach the ACME directory")
+    }
 }
 
 struct InstantAcme {
     account: Account,
+    profile: Option<String>,
 }
 
 #[async_trait]
@@ -178,23 +208,13 @@ impl CertificateAuthority for InstantAcme {
         csr_der: &[u8],
         publisher: &dyn ChallengePublisher,
     ) -> Result<String> {
-        // Resuming is an optimization, never an obligation. An order is not
-        // durable — Let's Encrypt expires one in seven days and its
-        // authorizations in thirty — so a stored URL can refer to something
-        // that has aged out, gone invalid, or is simply no longer there. Every
-        // one of those is unrecoverable, and treating any of them as an error
-        // would wedge the host permanently: the URL is persisted, so each retry
-        // would resume the same dead order and fail the same way forever.
-        // Falling back to a new order costs one order against the rate limit,
-        // once, and is the only thing that ever gets the host serving again.
+        // ACME orders expire. Resume usable orders, but replace missing,
+        // unreadable or invalid ones so a persisted URL cannot wedge a host.
         let mut resumed = None;
         if let Some(url) = resume {
             match self.account.order(url.to_string()).await {
                 Ok(mut existing) => match existing.refresh().await.map(|state| state.status) {
-                    // Finalized already, or being signed right now. `poll_ready`
-                    // below returns only on Ready or Invalid, so left to it an
-                    // order the CA had already signed would be polled until the
-                    // retry policy gave up.
+                    // `poll_ready` does not complete for already finalized orders.
                     Ok(OrderStatus::Valid | OrderStatus::Processing) => {
                         return existing
                             .poll_certificate(&RetryPolicy::default())
@@ -217,19 +237,25 @@ impl CertificateAuthority for InstantAcme {
 
         let mut order = match resumed {
             Some(order) => order,
-            None => self
-                .account
-                .new_order(&NewOrder::new(&[Identifier::Dns(host.to_string())]))
-                .await
-                .context("create an ACME order")?,
+            None => {
+                let identifiers = [Identifier::Dns(host.to_string())];
+                let mut new_order = NewOrder::new(&identifiers);
+                if let Some(profile) = self.profile.as_deref() {
+                    new_order = new_order.profile(profile);
+                }
+                self.account.new_order(&new_order).await.with_context(|| {
+                    match self.profile.as_deref() {
+                        Some(profile) => format!("create an ACME order on profile {profile}"),
+                        None => "create an ACME order".to_string(),
+                    }
+                })?
+            }
         };
-        // Before any challenge work, so that whatever happens next there is an
-        // order to come back to instead of a fresh one to spend. Written after
-        // the fallback above, so a replaced order replaces the stored URL too.
+        // Persist before challenge work so an interruption can resume this order.
         publisher.order_created(order.url()).await?;
 
         // Publish the answer before telling the CA anything is ready: the CA
-        // may reach any edge, so it has to be in the control plane first.
+        // may reach any edge, so it has to be in Supabase first.
         //
         // RFC 8555 needs exactly one challenge completed per authorization, so
         // naru answers the first type it can. HTTP-01 comes first because port
@@ -290,7 +316,7 @@ impl CertificateAuthority for InstantAcme {
         for challenge in &published {
             if let Err(error) = publisher.retire(host, challenge).await {
                 tracing::warn!(
-                    error = crate::serve::chain(&error),
+                    error = crate::chain(&error),
                     %host,
                     "could not retire a challenge answer"
                 );
@@ -332,7 +358,7 @@ pub fn tls_alpn_certificate(host: &str, digest_b64: &str) -> Result<(String, Str
         .decode(digest_b64)
         .context("challenge digest is not base64url")?;
     // RFC 8737 carries a SHA-256 digest, and rcgen asserts rather than errors on
-    // any other length. These values come back from the control plane, so a
+    // any other length. These values come back from Supabase, so a
     // malformed row would panic the loop that reads them — on every edge, every
     // tick — instead of being one answer skipped with a warning.
     if digest.len() != 32 {

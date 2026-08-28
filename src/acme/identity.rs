@@ -2,7 +2,7 @@
 //!
 //! Created on first run. The private key stays on local disk with `0600`
 //! permissions and is never uploaded; only the public key is registered with the
-//! control plane. Other edges seal secrets to that public key, so a surviving
+//! Supabase. Other edges seal secrets to that public key, so a surviving
 //! edge can re-seal for a replacement without any key ever being transmitted.
 
 use crate::acme::hpke;

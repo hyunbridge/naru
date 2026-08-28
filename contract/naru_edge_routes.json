@@ -1,0 +1,20 @@
+[
+  {
+    "host": "contract.example",
+    "pattern": "/api/*",
+    "upstream": "https://origin.example/v1",
+    "strip_prefix": true,
+    "preserve_host": false,
+    "timeout_ms": 12345,
+    "max_concurrent": 7,
+    "request_headers": {
+      "x-origin-key": "contract",
+      "x-remove-client": null
+    },
+    "response_headers": {
+      "referrer-policy": "no-referrer",
+      "x-remove-from-origin": null,
+      "strict-transport-security": "max-age=31536000"
+    }
+  }
+]

@@ -4,8 +4,10 @@
 //! `http` parts and a body to [`crate::serve::Engine`], which is why a third
 //! transport is a new listener rather than a second dispatch path.
 
-use crate::serve::{ConnectionLimits, Engine, ResponseBody};
+use crate::serve::{Engine, ResponseBody};
+#[cfg(feature = "h3")]
 use bytes::{Buf, Bytes};
+#[cfg(feature = "h3")]
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
@@ -13,14 +15,115 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 
+/// The already-validated value an origin should receive as `x-forwarded-for`.
+///
+/// TCP peer addresses cannot change during a connection, so formatting this
+/// once avoids rebuilding the same string and reparsing it as a header on every
+/// keep-alive request. It travels as a request extension instead of an inbound
+/// header: synthetic metadata must not change the limits applied to the bytes
+/// the client actually sent, and it must never be confused with an untrusted
+/// client-supplied forwarding header.
+#[derive(Clone, Debug)]
+pub(crate) struct ForwardedFor {
+    value: http::HeaderValue,
+}
+
+impl ForwardedFor {
+    pub(crate) fn from_peer(peer: IpAddr) -> Self {
+        Self {
+            value: http::HeaderValue::from_str(&peer.to_string())
+                .expect("an IP address is a valid HTTP header value"),
+        }
+    }
+}
+
+impl ForwardedFor {
+    /// The rendered address, for the access line.
+    ///
+    /// An IP address is ASCII by construction, so this cannot fail; taking it
+    /// as text keeps the log from formatting the same address a second time.
+    pub(crate) fn as_str(&self) -> &str {
+        self.value.to_str().unwrap_or_default()
+    }
+}
+
+impl AsRef<http::HeaderValue> for ForwardedFor {
+    fn as_ref(&self) -> &http::HeaderValue {
+        &self.value
+    }
+}
+
+impl From<ForwardedFor> for http::HeaderValue {
+    fn from(forwarded_for: ForwardedFor) -> Self {
+        forwarded_for.value
+    }
+}
+
+/// Immutable state shared by every request on one TLS-over-TCP connection.
+/// Keeping it behind one `Arc` replaces separate per-request refcount traffic
+/// for the engine and SNI, and gives the request service a single capture.
+struct SecureConnection {
+    engine: Arc<Engine>,
+    sni: Option<Box<str>>,
+    forwarded_for: ForwardedFor,
+}
+
+async fn handle_secure_request(
+    connection: Arc<SecureConnection>,
+    request: hyper::Request<Incoming>,
+) -> Result<http::Response<ResponseBody>, std::convert::Infallible> {
+    let (parts, body) = request.into_parts();
+    Ok(connection
+        .engine
+        .handle_secure(
+            parts,
+            body,
+            &connection.forwarded_for,
+            connection.sni.as_deref(),
+        )
+        .await)
+}
+
+/// Bounds carried from configuration into the listeners.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionLimits {
+    pub max_connections: u64,
+    /// Concurrent requests per connection: HTTP/2 streams, and the QUIC bidi
+    /// stream ceiling that means the same thing for HTTP/3.
+    pub max_streams: u32,
+    pub header_read_timeout: Duration,
+    pub tls_handshake_timeout: Duration,
+    /// Ceiling on hyper's HTTP/1 read buffer, sized from the request limits so
+    /// that raising them cannot leave the parser rejecting first.
+    pub max_head_buffer: usize,
+}
 /// HTTP/2 keep-alive probing, so a peer that vanishes without a FIN releases
 /// its connection slot instead of holding it until the process restarts.
 const H2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// The HTTP/2 flow-control window, held at the protocol default rather than
+/// hyper's larger one. Applied to both the connection and each stream, in both
+/// directions: the same number bounds what an origin can put in flight toward
+/// this process. See [`http2_builder`] and `proxy::client`.
+pub const H2_FLOW_CONTROL_WINDOW: u32 = 65_535;
 const H2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long to wait before accepting again once the process is out of
+/// descriptors. Long enough that in-flight connections get scheduled and
+/// close, short enough to be invisible once they have.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether an accept failed because there was nothing left to accept it with,
+/// as opposed to because the connection itself went away.
+fn out_of_descriptors(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE) | Some(libc::ENFILE) | Some(libc::ENOBUFS) | Some(libc::ENOMEM)
+    )
+}
 
 pub async fn bind(addr: &str) -> std::io::Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind(addr).await?;
@@ -34,14 +137,16 @@ pub async fn serve_plaintext(
     limits: ConnectionLimits,
     shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    accept_loop(listener, limits, shutdown, move |stream, peer, watcher| {
+    // Plaintext answers a challenge or points at https; neither needs to know
+    // who asked, so the peer is not carried past the accept.
+    accept_loop(listener, limits, shutdown, move |stream, _peer, watcher| {
         let engine = Arc::clone(&engine);
         async move {
             let service = hyper::service::service_fn(move |request: hyper::Request<Incoming>| {
                 let engine = Arc::clone(&engine);
                 async move {
                     let (parts, _body) = request.into_parts();
-                    Ok::<_, std::convert::Infallible>(engine.handle_plaintext(&parts, peer).await)
+                    Ok::<_, std::convert::Infallible>(engine.handle_plaintext(&parts).await)
                 }
             });
             let conn = http1_builder(&limits).serve_connection(TokioIo::new(stream), service);
@@ -86,23 +191,19 @@ pub async fn serve_tls(
             // The name this connection's certificate was chosen for. Every
             // request on it is checked against it, so a client cannot be served
             // one host's route under another host's certificate.
-            let sni: Option<Arc<str>> = tls
+            let sni: Option<Box<str>> = tls
                 .get_ref()
                 .1
                 .server_name()
-                .map(|name| name.to_ascii_lowercase().into());
+                .map(|name| name.to_ascii_lowercase().into_boxed_str());
             let io = TokioIo::new(tls);
+            let connection = Arc::new(SecureConnection {
+                engine,
+                sni,
+                forwarded_for: ForwardedFor::from_peer(peer),
+            });
             let service = hyper::service::service_fn(move |request: hyper::Request<Incoming>| {
-                let engine = Arc::clone(&engine);
-                let sni = sni.clone();
-                async move {
-                    let (parts, body) = request.into_parts();
-                    Ok::<http::Response<ResponseBody>, std::convert::Infallible>(
-                        engine
-                            .handle_secure(parts, body, peer, sni.as_deref())
-                            .await,
-                    )
-                }
+                handle_secure_request(Arc::clone(&connection), request)
             });
             if h2 {
                 let conn = http2_builder(&limits).serve_connection(io, service);
@@ -122,6 +223,7 @@ pub async fn serve_tls(
 /// and a body adapter, not a second dispatch path — is discharged here. Nothing
 /// below `Engine` knows this exists: the request arrives as the same `http`
 /// parts, the response leaves as the same body.
+#[cfg(feature = "h3")]
 pub async fn serve_h3(
     engine: Arc<Engine>,
     endpoint: quinn::Endpoint,
@@ -167,6 +269,7 @@ pub async fn serve_h3(
     Ok(())
 }
 
+#[cfg(feature = "h3")]
 async fn serve_quic_connection(
     engine: Arc<Engine>,
     incoming: quinn::Incoming,
@@ -224,6 +327,7 @@ async fn serve_quic_connection(
     Ok(())
 }
 
+#[cfg(feature = "h3")]
 async fn serve_h3_request(
     engine: Arc<Engine>,
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
@@ -233,6 +337,11 @@ async fn serve_h3_request(
     let (request, stream) = resolver.resolve_request().await?;
     let (mut send, recv) = stream.split();
     let (parts, _) = request.into_parts();
+
+    // Unlike TCP, QUIC permits address migration. Cache only for this request,
+    // after `remote_address` was read in the accept loop, so a migrated client
+    // is never forwarded under the address used by an earlier stream.
+    let forwarded_for = ForwardedFor::from_peer(peer);
 
     // The body adapter. h3 hands over buffers; `Engine` wants an `http_body`.
     // The `Option` in the state is what ends the stream after an error, rather
@@ -253,14 +362,14 @@ async fn serve_h3_request(
     ));
 
     let response = engine
-        .handle_secure(parts, body, peer, sni.as_deref())
+        .handle_secure(parts, body, &forwarded_for, sni.as_deref())
         .await;
     let (mut parts, mut body) = response.into_parts();
     // hyper stamps `Date` on everything it encodes; h3 does not, so this is the
     // one transport that still has to say it.
     parts.headers.insert(
         http::header::DATE,
-        http::HeaderValue::from_str(&crate::serve::http_date(crate::serve::now()))
+        http::HeaderValue::from_str(&httpdate::fmt_http_date(std::time::SystemTime::now()))
             .expect("an IMF-fixdate is a valid header value"),
     );
     send.send_response(http::Response::from_parts(parts, ()))
@@ -325,12 +434,36 @@ fn http1_builder(limits: &ConnectionLimits) -> http1::Builder {
     // Bounds how long a connection may hold a slot without sending a request
     // head. Applies per request, so keep-alive is unaffected.
     builder.header_read_timeout(limits.header_read_timeout);
+    // Preserving or rewriting header-name case adds work and private request
+    // metadata that no edge decision consumes. rustls accepts vectored writes
+    // but builds a temporary slice vector for them; flattening the small head
+    // and body used by the common path avoids that allocation and lets them
+    // enter one TLS record together.
+    builder.preserve_header_case(false);
+    builder.title_case_headers(false);
+    builder.writev(false);
+    // Pipelining is accepted, but delaying a completed response in hope of a
+    // following one raises latency for the overwhelmingly sequential case.
+    builder.pipeline_flush(false);
+    // hyper grows this buffer to 8 KiB + 4 KiB per header it will accept —
+    // about 408 KiB — before the engine's own header limit ever runs. On a
+    // 1 GB edge that is most of a megabyte per connection spent parsing a head
+    // that will be rejected at 16 KiB anyway.
+    builder.max_buf_size(limits.max_head_buffer);
     builder
 }
 
 fn http2_builder(limits: &ConnectionLimits) -> http2::Builder<TokioExecutor> {
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder.timer(TokioTimer::new());
+    // Flow-control windows are pinned to the protocol default of 65,535 bytes.
+    // A larger connection window would let an attacker put nearly its full
+    // increase in flight while bodies wait to be consumed, and it does not help
+    // the small-response workload measured here. Hyper does not leave them
+    // there on its own — it raises both to 1 MiB unless told otherwise, which
+    // is sixteen times the intended ceiling on every connection.
+    builder.initial_connection_window_size(H2_FLOW_CONTROL_WINDOW);
+    builder.initial_stream_window_size(H2_FLOW_CONTROL_WINDOW);
     builder.max_concurrent_streams(limits.max_streams);
     builder.keep_alive_interval(H2_KEEPALIVE_INTERVAL);
     builder.keep_alive_timeout(H2_KEEPALIVE_TIMEOUT);
@@ -361,7 +494,22 @@ where
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
+                // Accept failures are per-connection or recoverable resource
+                // errors; keep the listener alive and apply backoff as needed.
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        tracing::warn!(%error, "accept failed");
+                        if out_of_descriptors(&error) {
+                            // This one does not clear inside the loop. Retrying
+                            // at full speed spends the CPU that the connections
+                            // already accepted need in order to finish and hand
+                            // a descriptor back.
+                            tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        }
+                        continue;
+                    }
+                };
                 // At the limit, refuse immediately rather than queueing work
                 // that would make every other connection slower.
                 let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
@@ -390,7 +538,24 @@ mod tests {
     use super::*;
     use crate::request::RequestLimits;
     use crate::route::RouteStore;
+    use rustls_pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn only_descriptor_exhaustion_earns_the_accept_backoff() {
+        // The two that mean "no descriptor left" back off; the ones that mean
+        // "that one connection is gone" retry immediately, because waiting on
+        // them would stall every other client behind a departed one.
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(out_of_descriptors(&std::io::Error::from_raw_os_error(code)));
+        }
+        for code in [libc::ECONNABORTED, libc::EAGAIN, libc::EINTR, libc::EPROTO] {
+            assert!(!out_of_descriptors(&std::io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        assert!(!out_of_descriptors(&std::io::Error::other("no errno")));
+    }
 
     fn limits() -> ConnectionLimits {
         ConnectionLimits {
@@ -398,7 +563,18 @@ mod tests {
             max_streams: 100,
             header_read_timeout: std::time::Duration::from_secs(15),
             tls_handshake_timeout: std::time::Duration::from_secs(10),
+            max_head_buffer: 32 * 1024,
         }
+    }
+
+    #[test]
+    fn forwarded_for_cache_is_distinct_for_each_peer() {
+        let first = ForwardedFor::from_peer("192.0.2.10".parse().unwrap());
+        let second = ForwardedFor::from_peer("2001:db8::20".parse().unwrap());
+
+        assert_eq!(first.as_ref(), "192.0.2.10");
+        assert_eq!(second.as_ref(), "2001:db8::20");
+        assert_ne!(first.as_ref(), second.as_ref());
     }
 
     /// `http://` on the TLS port is a common mistake, and what a client is told
@@ -456,7 +632,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(
-                rustls_pemfile::certs(&mut cert_pem.as_bytes())
+                rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                     .next()
                     .unwrap()
                     .unwrap(),
@@ -521,10 +697,7 @@ mod tests {
                 !response.contains("Connection: close"),
                 "unexpected: {response}"
             );
-            // naru stopped stamping `Date` itself so hyper's once-a-second
-            // cache is actually reached. That only holds while hyper keeps
-            // doing it: if `auto_date_header` ever defaults off, every response
-            // silently loses a header RFC 9110 requires.
+            // Pin hyper's automatic Date header, required by RFC 9110.
             assert!(
                 response.to_ascii_lowercase().contains("\r\ndate: "),
                 "hyper must supply the date header: {response}"
@@ -540,6 +713,10 @@ mod tests {
     /// only exists on this path — the SNI carried out of a handshake with no
     /// TLS records, the field-section ceiling h3 leaves unbounded by default,
     /// and a listener that has to stop without hanging.
+    ///
+    /// Only compiled with the transport it tests, which means `cargo test`
+    /// alone no longer covers it — CI has to run `--features h3` as well.
+    #[cfg(feature = "h3")]
     #[tokio::test]
     async fn http3_answers_from_the_same_engine() {
         let engine = Engine::new(
@@ -580,7 +757,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(
-                rustls_pemfile::certs(&mut cert_pem.as_bytes())
+                rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                     .next()
                     .unwrap()
                     .unwrap(),
@@ -651,8 +828,7 @@ mod tests {
             "the field-section ceiling must be advertised, not left to the engine"
         );
 
-        // Shutdown has to end the listener, not wait out the drain window: the
-        // endpoint used to be closed under the connections instead.
+        // Shutdown must end the listener within the test deadline.
         let _ = tx.send(true);
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(5), server)

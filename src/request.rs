@@ -5,8 +5,10 @@
 //! knows which protocol carried the request, which is what keeps adding a
 //! transport from touching routing or proxying.
 
-use crate::canonical::{Host, PathError, canonicalize_host, canonicalize_path_with_limit};
-use std::net::IpAddr;
+use crate::canonical::{
+    CanonicalString, Host, PathError, canonicalize_host_header, canonicalize_path_cow_with_limit,
+    canonicalize_uri_authority,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpVersion {
@@ -25,10 +27,7 @@ pub struct Request {
     /// Canonical path: leading slash, NFC, single slashes, no dot segments.
     pub path: String,
     /// Raw query string without the leading `?`, if present.
-    pub query: Option<String>,
-    /// Socket peer address. The L4 load balancer preserves the source IP, so
-    /// this is the true client address; forwarded-IP headers are never trusted.
-    pub peer: IpAddr,
+    pub query: Option<CanonicalString>,
 }
 
 impl Request {
@@ -91,7 +90,6 @@ pub struct RequestLimits {
 /// same `http` types, so a third transport reuses this unchanged.
 pub fn normalize(
     parts: &http::request::Parts,
-    peer: IpAddr,
     limits: &RequestLimits,
 ) -> Result<Request, RequestError> {
     if parts.headers.len() as u64 > limits.max_headers {
@@ -110,54 +108,78 @@ pub fn normalize(
         return Err(RequestError::HeadersTooLarge);
     }
 
-    // More than one Host header is a request-smuggling primitive.
-    let host_values: Vec<_> = parts.headers.get_all(http::header::HOST).iter().collect();
-    if host_values.len() > 1 {
+    // More than one Host header is a request-smuggling primitive. Counted by
+    // walking the iterator rather than collecting it: the answer is "is there a
+    // second one", and a Vec to hold at most two references was an allocation
+    // on every request.
+    let mut host_values = parts.headers.get_all(http::header::HOST).iter();
+    let first_host = host_values.next();
+    if host_values.next().is_some() {
         return Err(RequestError::BadAuthority);
     }
-    let host_header = host_values
-        .first()
-        .map(|v| v.to_str().map_err(|_| RequestError::BadAuthority))
+    let host_header = first_host;
+    let host_header_text = host_header
+        .map(|value| value.to_str().map_err(|_| RequestError::BadAuthority))
         .transpose()?;
-    let uri_authority = parts.uri.authority().map(|a| a.as_str());
+    let uri_authority = parts.uri.authority();
 
     // When both are present they must agree after canonicalization. Front and
     // back ends that disagree about the authority is the other half of the
     // smuggling primitive above.
-    if let (Some(a), Some(h)) = (uri_authority, host_header) {
-        let a = canonicalize_host(a).map_err(|_| RequestError::BadAuthority)?;
-        let h = canonicalize_host(h).map_err(|_| RequestError::BadAuthority)?;
-        if a != h {
-            return Err(RequestError::AuthorityMismatch);
+    //
+    // Canonicalized once, not three times: the old shape canonicalized the
+    // authority, then the header, then the authority again to build the
+    // result. Identical raw strings cannot canonicalize differently, so the
+    // header is only put through it when it actually differs.
+    let host = match (uri_authority, host_header.zip(host_header_text)) {
+        (Some(a), Some(h)) => {
+            let from_authority =
+                canonicalize_uri_authority(a).map_err(|_| RequestError::BadAuthority)?;
+            if a.as_str() != h.1 {
+                let from_header =
+                    canonicalize_host_header(h.0).map_err(|_| RequestError::BadAuthority)?;
+                if from_authority != from_header {
+                    return Err(RequestError::AuthorityMismatch);
+                }
+            }
+            from_authority
         }
-    }
+        (Some(one), None) => {
+            canonicalize_uri_authority(one).map_err(|_| RequestError::BadAuthority)?
+        }
+        (None, Some((one, _))) => {
+            canonicalize_host_header(one).map_err(|_| RequestError::BadAuthority)?
+        }
+        (None, None) => return Err(RequestError::BadAuthority),
+    };
 
-    let authority = uri_authority
-        .or(host_header)
-        .ok_or(RequestError::BadAuthority)?;
-    let host = canonicalize_host(authority).map_err(|_| RequestError::BadAuthority)?;
-
-    let target = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+    let path_and_query = parts.uri.path_and_query();
+    let target = path_and_query.map(|value| value.as_str()).unwrap_or("/");
     if target.len() as u64 > limits.max_target_bytes {
         return Err(RequestError::TooLong);
     }
-    let (raw_path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, Some(q.to_string())),
+    let (raw_path, query_range) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(path.len() + 1..path.len() + 1 + query.len())),
         None => (target, None),
     };
     // asterisk-form and authority-form are not valid origin-form targets.
     if raw_path == "*" || !raw_path.starts_with('/') {
         return Err(RequestError::BadPath);
     }
-    let path =
-        canonicalize_path_with_limit(raw_path, limits.max_path_bytes).map_err(|e| match e {
+    let canonical_path = canonicalize_path_cow_with_limit(raw_path, limits.max_path_bytes)
+        .map_err(|e| match e {
             PathError::TooLong => RequestError::TooLong,
             _ => RequestError::BadPath,
         })?;
+    let path = canonical_path.into_owned();
+    let query = query_range.map(|range| {
+        CanonicalString::path_and_query(
+            path_and_query
+                .expect("a query is part of a path-and-query")
+                .clone(),
+            range,
+        )
+    });
 
     Ok(Request {
         method: parts.method.clone(),
@@ -170,7 +192,6 @@ pub fn normalize(
         host,
         path,
         query,
-        peer,
     })
 }
 
@@ -191,10 +212,6 @@ mod tests {
         builder.body(()).unwrap().into_parts().0
     }
 
-    fn peer() -> IpAddr {
-        "203.0.113.9".parse().unwrap()
-    }
-
     #[test]
     fn normalizes_target_and_authority() {
         let p = parts(
@@ -202,10 +219,26 @@ mod tests {
                 .uri("/a/b?x=1")
                 .header(http::header::HOST, "Example.COM"),
         );
-        let request = normalize(&p, peer(), &limits()).unwrap();
+        let request = normalize(&p, &limits()).unwrap();
         assert_eq!(request.path, "/a/b");
         assert_eq!(request.query.as_deref(), Some("x=1"));
         assert_eq!(request.host.name, "example.com");
+    }
+
+    #[test]
+    fn borrowed_host_and_query_outlive_the_http_parts_that_owned_them() {
+        let request = {
+            let p = parts(
+                http::Request::builder()
+                    .uri("/already/canonical?quote=%22&slash=%2F")
+                    .header(http::header::HOST, "borrowed.example"),
+            );
+            normalize(&p, &limits()).unwrap()
+        };
+
+        assert_eq!(request.host.name, "borrowed.example");
+        assert_eq!(request.path, "/already/canonical");
+        assert_eq!(request.query.as_deref(), Some("quote=%22&slash=%2F"));
     }
 
     #[test]
@@ -217,7 +250,7 @@ mod tests {
                 .header(http::header::HOST, "b.example"),
         );
         assert_eq!(
-            normalize(&p, peer(), &limits()).unwrap_err(),
+            normalize(&p, &limits()).unwrap_err(),
             RequestError::BadAuthority
         );
     }
@@ -230,7 +263,7 @@ mod tests {
                 .header(http::header::HOST, "b.example"),
         );
         assert_eq!(
-            normalize(&p, peer(), &limits()).unwrap_err(),
+            normalize(&p, &limits()).unwrap_err(),
             RequestError::AuthorityMismatch
         );
     }
@@ -242,10 +275,7 @@ mod tests {
                 .uri("https://a.example/path")
                 .header(http::header::HOST, "A.EXAMPLE."),
         );
-        assert_eq!(
-            normalize(&p, peer(), &limits()).unwrap().host.name,
-            "a.example"
-        );
+        assert_eq!(normalize(&p, &limits()).unwrap().host.name, "a.example");
     }
 
     #[test]
@@ -256,13 +286,13 @@ mod tests {
                 .header(http::header::HOST, "a.example"),
         );
         assert_eq!(
-            normalize(&bad, peer(), &limits()).unwrap_err(),
+            normalize(&bad, &limits()).unwrap_err(),
             RequestError::BadPath
         );
 
         let no_host = parts(http::Request::builder().uri("/"));
         assert_eq!(
-            normalize(&no_host, peer(), &limits()).unwrap_err(),
+            normalize(&no_host, &limits()).unwrap_err(),
             RequestError::BadAuthority
         );
     }
@@ -280,7 +310,7 @@ mod tests {
             ..limits()
         };
         assert_eq!(
-            normalize(&p, peer(), &tight).unwrap_err(),
+            normalize(&p, &tight).unwrap_err(),
             RequestError::HeadersTooLarge
         );
     }
