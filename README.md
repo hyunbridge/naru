@@ -21,8 +21,10 @@ database request and the last valid table survives a temporary outage.
 
 ## Deployment
 
-Naru is deployed as a single binary or container. Runtime integration uses the
-configured Supabase URL, publishable key, and machine credentials.
+Naru is deployed as a single binary or container. This repository also carries
+the Supabase migrations, Auth-hook configuration, local seed, and database
+contract check needed to reproduce its control plane. See
+[SUPABASE.md](SUPABASE.md) for local and hosted setup.
 
 Required production settings:
 
@@ -108,13 +110,27 @@ unsupported because it would require tenant DNS credentials on the edge.
 |---|---|---|
 | `NARU_WORKDIR` | `./data` | identity and auth-session directory |
 | `NARU_EDGE_ID` | `edge-1` | edge identity |
+| `NARU_SUPABASE_URL` | — | Supabase HTTPS origin; loopback HTTP is allowed |
+| `NARU_SUPABASE_PUBLISHABLE_KEY` | — | project publishable key |
+| `NARU_AUTH_EMAIL` / `NARU_AUTH_PASSWORD` | — | provisioned edge Auth identity |
+| `NARU_AUTH_SESSION` | `<workdir>/auth-session.json` | persistent refreshed session |
 | `NARU_HTTP_ADDR` | `0.0.0.0:8080` | plaintext and HTTP-01 listener |
 | `NARU_HTTPS_ADDR` | — | TLS listener; required in production |
 | `NARU_MGMT_ADDR` | `127.0.0.1:9090` | `/livez`, `/readyz`, and `/metrics` |
+| `NARU_EXPERIMENTAL_H3` | `false` | enable compiled-in HTTP/3 support |
 | `NARU_INTERNAL_UPSTREAMS` | empty | explicitly trusted private/plaintext origins |
 | `NARU_SYNC_INTERVAL_SECS` | `15` | Supabase refresh interval |
 | `NARU_LIMIT_CONNECTIONS` | `10000` | concurrent connection ceiling |
+| `NARU_LIMIT_STREAMS` | `100` | concurrent HTTP/2 or HTTP/3 streams per connection |
 | `NARU_LIMIT_BODY_BYTES` | `16777216` | request body ceiling |
+| `NARU_LIMIT_TARGET_BYTES` | `8192` | request-target ceiling |
+| `NARU_LIMIT_PATH_BYTES` | `4096` | canonical path ceiling |
+| `NARU_LIMIT_HEADERS` | `100` | header-count ceiling |
+| `NARU_LIMIT_HEADER_BYTES` | `16384` | combined header bytes ceiling |
+| `NARU_HEADER_READ_TIMEOUT_SECS` | `15` | request-header deadline |
+| `NARU_TLS_HANDSHAKE_TIMEOUT_SECS` | `10` | TLS handshake deadline |
+| `NARU_DRAIN_DELAY_SECS` | `2` | delay after readiness fails before drain |
+| `NARU_SHUTDOWN_TIMEOUT_SECS` | `15` | graceful-drain ceiling |
 | `NARU_DEV_MODE` | `false` | permits startup without Supabase or TLS for transport tests |
 
 ACME settings:
@@ -135,6 +151,8 @@ ACME settings:
 
 ```bash
 docker build -t naru .
+cp deploy/naru.container.env.example naru.env
+# Fill in naru.env before starting the container.
 docker run --rm --env-file naru.env \
   -p 80:8080 -p 443:8443 \
   -v naru-data:/data \
@@ -148,9 +166,19 @@ The runtime image contains no shell, package manager, or OpenSSL.
 ## Development
 
 ```bash
+cargo fmt --all -- --check
 cargo test
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo test --features h3
+cargo clippy --all-targets --features h3 -- -D warnings
 ```
 
 Building needs cmake and a C compiler for `aws-lc-sys`. ACME changes require a
-real-directory staging run in addition to unit tests.
+real-directory staging run in addition to unit tests. The Rust checks are
+self-contained. The Supabase schema check needs PostgreSQL 15 or newer and is
+run with `./supabase/test.sh`; local and hosted instructions are in
+[SUPABASE.md](SUPABASE.md).
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

@@ -37,6 +37,8 @@ pub enum Error {
     BadUrl(String),
     #[error("Supabase response exceeds {max} bytes")]
     ResponseTooLarge { max: usize },
+    #[error("Supabase returned {returned} of {total} rows; the response was truncated")]
+    Truncated { returned: u64, total: u64 },
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -136,6 +138,10 @@ impl Client {
             .http
             .post(format!("{}{path}", self.cfg.url))
             .header("apikey", &self.cfg.publishable_key)
+            // Asking for the total is what makes truncation visible: without a
+            // count preference PostgREST reports the range it returned over an
+            // unknown total, which is indistinguishable from a complete answer.
+            .header("prefer", "count=exact")
             .bearer_auth(token)
             .json(body)
             .send()
@@ -255,8 +261,33 @@ fn stale_session(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
 }
 
+/// Whether a row-returning response carries fewer rows than the query matched.
+///
+/// Every list this client fetches is installed as a complete snapshot: a
+/// routing table replaces the one being served, and a recipient set decides who
+/// can ever open a sealed key. A server-side row cap — PostgREST's `db-max-rows`
+/// — would silently drop the tail of either, so a short answer is refused here
+/// rather than compiled into configuration. Fails open when the header is
+/// absent, which is a deployment that imposes no cap at all.
+fn truncation(headers: &reqwest::header::HeaderMap) -> Option<Error> {
+    let range = headers.get("content-range")?.to_str().ok()?;
+    let (returned, total) = range.split_once('/')?;
+    let total: u64 = total.parse().ok()?;
+    // `*` is PostgREST's empty range; anything else is `first-last`, inclusive.
+    let returned = match returned.split_once('-') {
+        Some((first, last)) => last.parse::<u64>().ok()? - first.parse::<u64>().ok()? + 1,
+        None => 0,
+    };
+    (returned < total).then_some(Error::Truncated { returned, total })
+}
+
 async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     let status = response.status();
+    if status.is_success()
+        && let Some(error) = truncation(response.headers())
+    {
+        return Err(error);
+    }
     let max = if status.is_success() {
         MAX_OK_BYTES
     } else {
@@ -350,6 +381,33 @@ fn atomic_private_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A short list installs as though it were the whole one: a routing table
+    /// loses its tail, and a recipient set seals a key the omitted edges can
+    /// never open. PostgREST reports the shortfall and nothing was reading it.
+    #[test]
+    fn a_row_capped_response_is_refused_rather_than_installed() {
+        fn range(value: &str) -> Option<Error> {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("content-range", value.parse().unwrap());
+            truncation(&headers)
+        }
+
+        assert!(matches!(
+            range("0-999/4321"),
+            Some(Error::Truncated {
+                returned: 1000,
+                total: 4321
+            })
+        ));
+        assert!(range("0-99/100").is_none(), "a complete page is complete");
+        assert!(range("*/0").is_none(), "an empty result is not truncated");
+        assert!(range("0-0/1").is_none(), "nor is a single scalar");
+        // No count preference honored, or a response that carries no range at
+        // all: nothing to check, and refusing here would break every call.
+        assert!(range("0-9/*").is_none());
+        assert!(truncation(&reqwest::header::HeaderMap::new()).is_none());
+    }
     use super::*;
 
     #[test]

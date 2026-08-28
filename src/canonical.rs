@@ -479,10 +479,10 @@ fn hex_val(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
-    /// The vectors in `canonical-vectors.json` pin the accepted host and path
-    /// rules and the forwarding round trip they must survive.
+    /// The vectors in `canonical-vectors.json` are the byte-identical contract
+    /// Naru shares with origins such as Haein that canonicalize again.
     const VECTORS: &str = include_str!("../canonical-vectors.json");
-    const VECTORS_SHA256: &str = "dda81e2a4eb2723ff3b229c56210e21be6ec133d01df7985b0059300e1f3f920";
+    const VECTORS_SHA256: &str = "c3c21362bffbc5a131c28177c86c32182317b5549d538ce233a4a09b371430fb";
 
     fn path_error_name(error: PathError) -> &'static str {
         match error {
@@ -751,12 +751,12 @@ mod tests {
     }
 
     #[test]
-    fn the_canonical_vectors_have_the_reviewed_digest() {
+    fn the_shared_vectors_are_the_file_both_projects_carry() {
         use sha2::{Digest, Sha256};
         assert_eq!(
             hex::encode(Sha256::digest(VECTORS.as_bytes())),
             VECTORS_SHA256,
-            "canonical-vectors.json changed; review the vectors and update the digest"
+            "canonical-vectors.json changed; update Haein's copy and both digests"
         );
     }
 
@@ -800,8 +800,8 @@ mod tests {
 
     /// The property the `%` re-encoding in `proxy.rs` rests on.
     ///
-    /// naru sends an origin a canonical path with every `%` written `%25`, so
-    /// its single decode pass yields the same string back. That only holds
+    /// Naru sends Haein a canonical path with every `%` written `%25`, so that
+    /// Haein's single decode pass yields the same string back. That only holds
     /// if a canonical path is a fixed point of the round trip — and if it ever
     /// stops holding, the re-encoding silently becomes a path rewrite.
     #[test]

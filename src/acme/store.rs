@@ -161,6 +161,11 @@ pub trait AcmeStore: Send + Sync {
     async fn acme_hosts(&self) -> Result<Vec<String>>;
 
     /// Acquire a lease, or `None` if another live holder has it.
+    ///
+    /// `now` is the caller's clock, and only a store that has no other one is
+    /// entitled to use it: whichever clock decides expiry decides who leads
+    /// issuance, so the Supabase store leaves that to the database and ignores
+    /// this.
     async fn acquire_lease(
         &self,
         resource: &str,
@@ -183,7 +188,19 @@ pub trait AcmeStore: Send + Sync {
     async fn save_account(&self, account: &AcmeAccount) -> Result<()>;
 
     async fn create_order(&self, order: &AcmeOrder) -> Result<String>;
-    async fn load_order_for_host(&self, directory: &str, host: &str) -> Result<Option<AcmeOrder>>;
+    /// The newest order for a host, optionally restricted to one status.
+    ///
+    /// Issuance wants the newest order whatever became of it, because that is
+    /// what a resumption picks up. Activation wants the newest *usable*
+    /// certificate, which is not the same row: a renewal that is pending or has
+    /// failed is newer than the certificate still serving traffic, and a
+    /// restart that took the newer row would serve no TLS at all.
+    async fn load_order_for_host(
+        &self,
+        directory: &str,
+        host: &str,
+        status: Option<&str>,
+    ) -> Result<Option<AcmeOrder>>;
     async fn update_order(&self, order: &AcmeOrder) -> Result<()>;
 
     async fn upsert_challenge(&self, challenge: &AcmeChallenge) -> Result<()>;
@@ -261,15 +278,17 @@ impl AcmeStore for SupabaseStore {
         resource: &str,
         holder: &str,
         ttl_secs: u64,
-        now: u64,
+        _now: u64,
     ) -> Result<Option<Lease>> {
         Ok(self
             .client
             .rpc(
                 "naru_edge_acquire_lease",
+                // `now` is not sent. Whoever supplies the clock decides who
+                // leads issuance, so the database supplies it; see
+                // `naru_edge_acquire_lease`.
                 &serde_json::json!({
-                    "p_resource": resource, "p_holder": holder,
-                    "p_ttl_secs": ttl_secs, "p_now": now
+                    "p_resource": resource, "p_holder": holder, "p_ttl_secs": ttl_secs
                 }),
             )
             .await?)
@@ -281,15 +300,15 @@ impl AcmeStore for SupabaseStore {
         holder: &str,
         generation: u64,
         ttl_secs: u64,
-        now: u64,
+        _now: u64,
     ) -> Result<Option<Lease>> {
         Ok(self
             .client
             .rpc(
                 "naru_edge_renew_lease",
                 &serde_json::json!({
-                    "p_resource": resource, "p_holder": holder, "p_generation": generation,
-                    "p_ttl_secs": ttl_secs, "p_now": now
+                    "p_resource": resource, "p_holder": holder,
+                    "p_generation": generation, "p_ttl_secs": ttl_secs
                 }),
             )
             .await?)
@@ -334,12 +353,19 @@ impl AcmeStore for SupabaseStore {
             .await?)
     }
 
-    async fn load_order_for_host(&self, directory: &str, host: &str) -> Result<Option<AcmeOrder>> {
+    async fn load_order_for_host(
+        &self,
+        directory: &str,
+        host: &str,
+        status: Option<&str>,
+    ) -> Result<Option<AcmeOrder>> {
         Ok(self
             .client
             .rpc(
                 "naru_edge_load_order",
-                &serde_json::json!({ "p_directory": directory, "p_host": host }),
+                &serde_json::json!({
+                    "p_directory": directory, "p_host": host, "p_status": status
+                }),
             )
             .await?)
     }
@@ -533,7 +559,11 @@ impl AcmeStore for InMemoryStore {
         match inner.leases.get(resource) {
             // Fencing: a renewal from a stale generation is refused, which is
             // what stops a paused holder from acting after losing the lease.
-            Some(current) if current.holder == holder && current.generation == generation => {
+            Some(current)
+                if current.holder == holder
+                    && current.generation == generation
+                    && current.expires_at > now =>
+            {
                 let lease = Lease {
                     expires_at: now + ttl_secs,
                     ..current.clone()
@@ -585,7 +615,12 @@ impl AcmeStore for InMemoryStore {
         Ok(order_id)
     }
 
-    async fn load_order_for_host(&self, directory: &str, host: &str) -> Result<Option<AcmeOrder>> {
+    async fn load_order_for_host(
+        &self,
+        directory: &str,
+        host: &str,
+        status: Option<&str>,
+    ) -> Result<Option<AcmeOrder>> {
         Ok(self
             .inner
             .lock()
@@ -593,6 +628,7 @@ impl AcmeStore for InMemoryStore {
             .orders
             .values()
             .filter(|o| o.directory == directory && o.host == host)
+            .filter(|o| status.is_none_or(|status| o.status == status))
             .max_by_key(|o| o.certificate_generation)
             .cloned())
     }
@@ -671,7 +707,7 @@ mod tests {
         assert_ne!(first, second);
         // The newest order is the one a resumption or renewal picks up.
         let latest = store
-            .load_order_for_host("dir", "a.example")
+            .load_order_for_host("dir", "a.example", None)
             .await
             .unwrap()
             .unwrap();

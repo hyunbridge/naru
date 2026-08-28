@@ -411,26 +411,44 @@ end $$;
 -- Leases
 -- ---------------------------------------------------------------------------
 
+-- The database keeps the time, and the caller does not get a say in it.
+--
+-- A lease decides which edge may talk to the CA, so a caller that supplied the
+-- clock could hold one indefinitely, or expire a healthy leader's, by naming a
+-- time of its choosing — with nothing more than the edge credentials it already
+-- has. Ordinary skew between honest edges moved the election around for the
+-- same reason. The TTL is bounded here too: a lease is a liveness token, and
+-- one held for an hour is a leader that cannot be replaced.
+create function naru_edge_lease_ttl(p_ttl_secs bigint) returns bigint
+language sql immutable as $$ select least(greatest(coalesce(p_ttl_secs, 60), 1), 300) $$;
+
 create function naru_edge_acquire_lease(
-  p_resource text, p_holder text, p_ttl_secs bigint, p_now bigint
+  p_resource text, p_holder text, p_ttl_secs bigint
 ) returns jsonb
 language plpgsql security definer set search_path = public, auth, pg_temp as $$
-declare edge text; result leases;
+declare edge text; result leases; db_now bigint; ttl bigint;
 begin
   edge := naru_require_edge();
   if edge <> p_holder then
     raise exception 'an edge may only hold a lease in its own name' using errcode = '42501';
   end if;
+  -- One resource exists. Naming it here keeps a caller from filling the table
+  -- with leases nothing arbitrates.
+  if p_resource <> 'acme' then
+    raise exception 'unknown lease resource %', p_resource using errcode = '22023';
+  end if;
+  db_now := extract(epoch from now());
+  ttl := naru_edge_lease_ttl(p_ttl_secs);
   -- Serialize contenders so two edges cannot both believe they acquired it.
   perform pg_advisory_xact_lock(hashtextextended('naru:lease:' || p_resource, 0));
 
   select * into result from leases where resource = p_resource;
-  if found and result.expires_at > p_now and result.holder <> p_holder then
+  if found and result.expires_at > db_now and result.holder <> p_holder then
     return null;
   end if;
 
   insert into leases (resource, holder, generation, expires_at)
-  values (p_resource, p_holder, coalesce(result.generation, 0) + 1, p_now + p_ttl_secs)
+  values (p_resource, p_holder, coalesce(result.generation, 0) + 1, db_now + ttl)
   on conflict (resource) do update
     set holder = excluded.holder,
         generation = leases.generation + 1,
@@ -445,7 +463,7 @@ end $$;
 -- Fenced: a renewal naming a generation that is no longer current is refused,
 -- which is what stops a stalled holder from acting after being replaced.
 create function naru_edge_renew_lease(
-  p_resource text, p_holder text, p_generation bigint, p_ttl_secs bigint, p_now bigint
+  p_resource text, p_holder text, p_generation bigint, p_ttl_secs bigint
 ) returns jsonb
 language plpgsql security definer set search_path = public, auth, pg_temp as $$
 declare edge text; result leases;
@@ -454,8 +472,13 @@ begin
   if edge <> p_holder then
     raise exception 'an edge may only renew its own lease' using errcode = '42501';
   end if;
-  update leases set expires_at = p_now + p_ttl_secs, updated_at = now()
+  -- A renewal is refused once the lease has lapsed by the database's clock, so
+  -- a holder cannot extend a lease another edge is entitled to take.
+  update leases
+  set expires_at = extract(epoch from now()) + naru_edge_lease_ttl(p_ttl_secs),
+      updated_at = now()
   where resource = p_resource and holder = p_holder and generation = p_generation
+    and expires_at > extract(epoch from now())
   returning * into result;
   if not found then
     return null;
@@ -540,7 +563,13 @@ end $$;
 -- Scoped the same way as the host list, and for the same reason: the row
 -- carries the sealed certificate key. An edge cannot open a copy that is not
 -- addressed to it, but there is no reason to hand it the ciphertext either.
-create function naru_edge_load_order(p_directory text, p_host text) returns jsonb
+-- `p_status` selects the newest order in that state rather than the newest
+-- order outright. Activation needs it: a pending or failed renewal is newer
+-- than the certificate still serving the host, and an edge that restarted
+-- mid-renewal must come back with the certificate it had.
+create function naru_edge_load_order(
+  p_directory text, p_host text, p_status text default null
+) returns jsonb
 language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
 declare result jsonb; edge text;
 begin
@@ -560,6 +589,7 @@ begin
     'certificate_generation', o.certificate_generation)
   into result from acme_orders o
   where o.directory = p_directory and o.host = p_host
+    and (p_status is null or o.status = p_status)
   order by o.certificate_generation desc limit 1;
   return result;
 end $$;
@@ -744,12 +774,12 @@ grant execute on function
   naru_edge_public_keys(),
   naru_edge_cert_recipients(text),
   naru_edge_acme_hosts(),
-  naru_edge_acquire_lease(text, text, bigint, bigint),
-  naru_edge_renew_lease(text, text, bigint, bigint, bigint),
+  naru_edge_acquire_lease(text, text, bigint),
+  naru_edge_renew_lease(text, text, bigint, bigint),
   naru_edge_load_account(text),
   naru_edge_save_account(text, jsonb),
   naru_edge_create_order(text, text, text, text),
-  naru_edge_load_order(text, text),
+  naru_edge_load_order(text, text, text),
   naru_edge_update_order(text, text, text, jsonb, text, bigint, text, integer, bigint),
   naru_edge_upsert_challenge(text, text, text, text, text, text, bigint),
   naru_edge_active_challenges()

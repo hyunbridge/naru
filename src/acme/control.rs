@@ -202,7 +202,7 @@ async fn reseal_secrets(
         }
     }
     for host in hosts {
-        let Some(mut order) = store.load_order_for_host(directory, host).await? else {
+        let Some(mut order) = store.load_order_for_host(directory, host, None).await? else {
             continue;
         };
         if order.encrypted_keys.is_empty() {
@@ -412,7 +412,7 @@ mod tests {
         assert!(reissue.is_empty());
 
         let order = store
-            .load_order_for_host("dir", "a.example")
+            .load_order_for_host("dir", "a.example", None)
             .await
             .unwrap()
             .unwrap();

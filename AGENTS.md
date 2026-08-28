@@ -40,11 +40,12 @@ without waiting for peers. Sealing uses the complete assigned recipient set,
 not a liveness-filtered subset; an omitted edge cannot recover a copy by
 re-sealing unless another eligible edge can decrypt it.
 
-**Canonicalization is a forwarding contract.** The edge only forwards safely
-when its canonical path survives the origin's decode pass unchanged.
-`canonical-vectors.json` is compiled into the test suite and its digest is
-pinned. Do not relax a rule in `canonical.rs` — a dot segment, a duplicate
-slash, an encoded separator — without updating the vectors and round-trip test.
+**Canonicalization is a forwarding contract.** Haein carries the same rules,
+and the edge only forwards safely because its canonical path survives the
+origin's decode pass unchanged. `canonical-vectors.json` is byte-identical in
+both repositories and compiled into both test suites. Do not relax a rule in
+`canonical.rs` — a dot segment, a duplicate slash, an encoded separator —
+without updating both copies, both digests, and the round-trip tests.
 
 ## Where things live
 
@@ -56,16 +57,20 @@ transports; a fourth transport should not touch `serve.rs`, `route.rs` or
 listener limits in `listen.rs`, and shared helpers in the crate root. Put a new
 type with its consumers.
 
-`contract/` contains captured Supabase RPC responses, and
-`src/contract.rs` deserializes them into the production types. Change something
-the client reads only together with those fixtures and their pinned digest.
+`supabase/` is the standalone control plane. Its two migration units remain
+byte-identical to `../control-plane/shared/` and `../control-plane/naru/` so a
+combined deployment can assemble them with haein. `contract/` contains RPC
+responses captured by `supabase/test.sh`, and `src/contract.rs` deserializes
+them into production types. Change something the client reads only together
+with those captures and their pinned digest.
 
 ## Testing
 
 Inline, no fixtures, no framework. One runnable check for anything with a
 branch, a loop, or a security consequence — not a suite per function.
 `acme/store.rs` contains Supabase adapter and the in-memory test model.
-Persistence branches and security consequences need direct tests.
+Persistence branches and security consequences need direct tests. Run
+`supabase/test.sh` against PostgreSQL for schema, RLS, seed, and RPC changes.
 
 ## Prose
 
