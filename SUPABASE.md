@@ -4,8 +4,8 @@ This repository contains the complete control plane Naru needs. A standalone
 checkout does not require the private parent workspace or a sibling repository:
 
 ```text
-supabase/config.toml                 local Auth and access-token-hook settings
-supabase/migrations/0001_shared.sql sites, domains, and administrators
+supabase/config.toml                 portable Auth and access-token-hook settings
+supabase/migrations/0001_core.sql   sites, domains, and administrators
 supabase/migrations/0002_naru.sql   routes, edges, ACME state, RLS, and RPCs
 supabase/seed.sql                    local-only users, edge, site, and route
 supabase/test.sh                     PostgreSQL and wire-contract verification
@@ -30,7 +30,7 @@ The local API listens on 56321 and PostgreSQL on 56322. These are deliberately
 outside Supabase's default range so Naru can run beside a sibling control-plane
 checkout on the same development host.
 
-The reset applies both migrations and the explicitly local-only seed. It creates:
+The reset applies every migration and the explicitly local-only seed. It creates:
 
 - `operator@example.com`, password `naru-local-dev`;
 - `edge-1@example.com`, password `naru-local-dev`, bound to edge `edge-1`;
@@ -81,6 +81,10 @@ and points to `public.custom_access_token_hook`. That hook gives an active edge
 the `naru_edge` database role; without it sign-in succeeds but every edge RPC is
 correctly refused.
 
+Set the production Site URL, redirect allowlist, SMTP, rate limits, and token
+lifetime in the Managed project; they are intentionally not stored in the
+environment-neutral repository configuration.
+
 Create the edge's Auth user in the dashboard with public sign-up disabled. Copy
 its UUID, then create the binding before the machine signs in for the first time:
 
@@ -98,26 +102,36 @@ insert into public.admin_users (user_id)
 values ('<operator Auth user UUID>');
 ```
 
+Operator table access and administrator RPCs require an `aal2` JWT. Enrol and
+verify a TOTP factor before using the browser/API session; merely being present
+in `admin_users` is intentionally insufficient.
+
 Provision a site, domain, route, and assignment in one transaction. This example
 uses a fixed UUID so every statement refers to exactly the same site:
 
 ```sql
 begin;
 
-insert into public.sites
-  (id, name, hsts_max_age, hsts_include_subdomains)
+insert into public.sites (id, name)
 values
-  ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'example', 31536000, true);
+  ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'example');
+
+insert into public.naru_site_settings
+  (site_id, response_headers)
+values
+  ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+   '{"strict-transport-security":"max-age=31536000; includeSubDomains"}');
 
 insert into public.domains (site_id, host)
 values ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'www.example.com');
 
 insert into public.upstreams
   (site_id, priority, pattern, url, strip_prefix, preserve_host,
-   timeout_ms, max_concurrent)
+   timeout_ms, max_concurrent, request_headers)
 values
   ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 0, '/*',
-   'https://origin.example.com', false, false, 30000, 64);
+   'https://origin.example.com', false, false, 30000, 64,
+   '{"x-origin-key":"route-token"}');
 
 insert into public.site_edges (site_id, edge_id)
 values ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'edge-1');
@@ -153,14 +167,9 @@ This keeps a compromised control plane from granting itself access to the
 edge's private network. The allow list does not prevent DNS rebinding, so list
 only names whose resolution the operator controls.
 
-`0001_shared.sql` is byte-identical to the shared unit used by the sibling
-control-plane project, and `0002_naru.sql` is byte-identical to its naru unit.
-That is what lets naru-only and naru+haein deployments keep the same tables and
-RLS rules. For a combined Supabase project, assemble and deploy the `both` mode
-from the control-plane repository; do not let two repositories maintain
-independent Supabase migration histories against one database. Changes to a
-shared or naru SQL unit must be copied to both locations and tested in both
-standalone and combined modes.
+These files are the complete public Naru control plane. The private integrated
+deployment pins the same core and Naru module bytes and adds Haein plus its own
+private platform module. 
 
 The forwarding path contract is separate from the database contract.
 `canonical-vectors.json` remains byte-identical in Naru and Haein so Haein's

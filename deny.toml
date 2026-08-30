@@ -1,0 +1,50 @@
+[graph]
+all-features = true
+targets = [
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+]
+
+[advisories]
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "simplest-path"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+allow-workspace = true
+deny = [
+    { crate = "ring", reason = "naru standardizes every cryptographic path on aws-lc-rs" },
+    { crate = "rustls-pemfile", reason = "PEM parsing lives in rustls-pki-types; rustls-pemfile is unmaintained" },
+]
+skip = [
+    { crate = "base64@0.23.1", reason = "rcgen's PEM dependency has moved ahead of the HTTP and ACME client ecosystem" },
+    { crate = "rustls-platform-verifier@0.6.2", reason = "reqwest has not yet converged on hyper-rustls' verifier release" },
+    { crate = "syn@2", reason = "x509-parser and ICU derive dependencies have not yet converged on syn 3" },
+    { crate = "untrusted@0.7.1", reason = "aws-lc-rs retains its internal legacy untrusted parser alongside rustls-webpki" },
+]
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

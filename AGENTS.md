@@ -57,9 +57,10 @@ transports; a fourth transport should not touch `serve.rs`, `route.rs` or
 listener limits in `listen.rs`, and shared helpers in the crate root. Put a new
 type with its consumers.
 
-`supabase/` is the standalone control plane. Its two migration units remain
-byte-identical to `../control-plane/shared/` and `../control-plane/naru/` so a
-combined deployment can assemble them with haein. `contract/` contains RPC
+`supabase/` is the complete public, standalone control plane; installing Naru
+must never require access to another repository. Its core and Naru migration
+modules are release artifacts also consumed by the private integrated control
+plane, where an explicit drift check pins their bytes. `contract/` contains RPC
 responses captured by `supabase/test.sh`, and `src/contract.rs` deserializes
 them into production types. Change something the client reads only together
 with those captures and their pinned digest.

@@ -139,9 +139,6 @@ tracing-appender = "0.2"
 base64 = "0.22"
 hex = "0.4"
 sha2 = "0.11"
-hmac = "0.13"
-p256 = { version = "0.14", features = ["ecdsa", "pem", "pkcs8"] }
-pem = "4"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 # X25519 + HKDF-SHA256 + ChaCha20-Poly1305; list every feature explicitly.
 hpke = { version = "0.14", default-features = false, features = [

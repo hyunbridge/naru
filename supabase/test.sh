@@ -67,12 +67,23 @@ grant select on auth.users to anon, authenticated;
 grant execute on function auth.uid(), auth.jwt(), auth.role() to anon, authenticated;
 SQL
 
-run_psql -X -q -v ON_ERROR_STOP=1 -d "$DB" \
-  -f "$ROOT/supabase/migrations/0001_shared.sql" \
-  -f "$ROOT/supabase/migrations/0002_naru.sql" \
-  -f "$ROOT/supabase/seed.sql"
+for sql in "$ROOT"/supabase/migrations/[0-9]*_*.sql "$ROOT/supabase/seed.sql"
+do
+  run_psql -X -q -v ON_ERROR_STOP=1 -d "$DB" < "$sql"
+done
 
-EXPECTED_TABLES='acme_accounts,acme_challenges,acme_orders,admin_users,domains,edges,leases,site_edges,sites,upstreams'
+# Managed Supabase's `postgres` role is not a superuser. This throwaway database
+# still needs to impersonate the gateway's machine role to exercise contracts.
+run_psql -X -q -v ON_ERROR_STOP=1 -d "$DB" <<'SQL'
+do $$
+begin
+  if not pg_has_role(current_user, 'naru_edge', 'member') then
+    execute format('grant naru_edge to %I', current_user);
+  end if;
+end $$;
+SQL
+
+EXPECTED_TABLES='acme_accounts,acme_challenges,acme_orders,admin_users,control_plane_modules,domains,edges,leases,naru_site_settings,site_edges,sites,upstreams'
 ACTUAL_TABLES=$(run_psql -X -tAq -d "$DB" -c \
   "select string_agg(tablename, ',' order by tablename) from pg_tables where schemaname = 'public'")
 if [ "$ACTUAL_TABLES" != "$EXPECTED_TABLES" ]; then
@@ -106,6 +117,23 @@ if [ "$HOOK" != 'naru_edge' ]; then
   exit 1
 fi
 
+ADMIN_STEP_UP=$(run_psql -X -tAq -v ON_ERROR_STOP=1 -d "$DB" <<'SQL'
+begin;
+set local role authenticated;
+do $$ begin perform set_config('request.jwt.claims',
+  '{"sub":"10000000-0000-4000-8000-000000000001","role":"authenticated","aal":"aal1"}', true); end $$;
+select not naru_is_admin();
+do $$ begin perform set_config('request.jwt.claims',
+  '{"sub":"10000000-0000-4000-8000-000000000001","role":"authenticated","aal":"aal2"}', true); end $$;
+select naru_is_admin();
+commit;
+SQL
+)
+if [ "$ADMIN_STEP_UP" != $'t\nt' ]; then
+  echo "administrator AAL2 boundary failed: $ADMIN_STEP_UP" >&2
+  exit 1
+fi
+
 # Build the same non-default world used by the checked-in contract captures.
 run_psql -X -q -v ON_ERROR_STOP=1 -d "$DB" <<'SQL'
 delete from edges;
@@ -122,15 +150,18 @@ delete from auth.users where id in (
 
 insert into auth.users (id, email)
   values ('11111111-1111-4111-8111-111111111111', 'edge-a@example.test');
-insert into sites (id, name, hsts_max_age, hsts_include_subdomains)
-  values ('22222222-2222-4222-8222-222222222222', 'contract', 31536000, true);
+insert into sites (id, name)
+  values ('22222222-2222-4222-8222-222222222222', 'contract');
+insert into naru_site_settings (site_id, response_headers)
+  values ('22222222-2222-4222-8222-222222222222',
+          '{"referrer-policy":"no-referrer","strict-transport-security":"max-age=31536000","x-remove-from-origin":null}'::jsonb);
 insert into domains (site_id, host)
   values ('22222222-2222-4222-8222-222222222222', 'contract.example');
 insert into upstreams (site_id, priority, pattern, url, strip_prefix, preserve_host,
-                       timeout_ms, max_concurrent, response_headers)
+                       timeout_ms, max_concurrent, request_headers)
   values ('22222222-2222-4222-8222-222222222222', 0, '/api/*',
           'https://origin.example/v1', true, false, 12345, 7,
-          '{"referrer-policy":"no-referrer"}'::jsonb);
+          '{"x-origin-key":"contract","x-remove-client":null}'::jsonb);
 insert into edges (id, public_key, auth_user_id)
   values ('edge-a', decode(repeat('ab', 32), 'hex'),
           '11111111-1111-4111-8111-111111111111');

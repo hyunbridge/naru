@@ -1,8 +1,96 @@
-/target
-/data
-.env
-.DS_Store
+# Build and runtime state
+/target/
+/data/
+*.profraw
+*.log
+/tmp/
 
-# Supabase CLI scratch, written by `supabase start`.
-supabase/.branches/
-supabase/.temp/
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# Supabase CLI state
+/supabase/.branches/
+/supabase/.temp/
+
+# Operating systems
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.DocumentRevisions-V100
+.TemporaryItems
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.Spotlight-V100
+.Trashes
+.fseventsd
+Network Trash Folder
+Temporary Items
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+*.stackdump
+.directory
+.Trash-*
+.nfs*
+
+# Editors and IDEs
+.idea/
+.vscode/
+.vs/
+.zed/
+.fleet/
+.nova/
+.history/
+.project
+.classpath
+.settings/
+*.code-workspace
+*.iml
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*~
+*.tmp
+*.bak
+*.orig
+*.rej
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.#*
+\#*\#
+
+# Local AI coding harness state
+.claude/
+.codex/
+.cursor/
+.continue/
+.windsurf/
+.roo/
+.kilocode/
+.junie/
+.amazonq/
+.gemini/
+.openhands/
+.devin/
+.qodo/
+.cody/
+.sourcegraph/
+.codeium/
+.tabnine/
+.augment/
+.aider*
+.mcp.json
+.github/copilot-instructions.md
+.github/instructions/
+.github/prompts/

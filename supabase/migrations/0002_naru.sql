@@ -1,17 +1,22 @@
 -- naru's half of the control plane.
 --
--- Applied after `shared/`, which owns `sites`, `domains`, `admin_users`, and
--- the administrator predicate. This unit assumes they exist and adds only what
--- naru itself reads. It may add policies to a shared table to widen access
--- for its own actors; it may not restate or narrow the shared baseline.
---
--- Everything below is the original schema with those blocks removed. Nothing
--- else was rewritten.
+-- Applied after `core/`, which owns neutral site, domain, and administrator
+-- state. This module owns only what Naru reads. It may grant Naru actors access
+-- to core-owned tables, but it may not redefine those tables or their contract.
 
--- naru's own policy on a site: HSTS is an edge property, so it is stored
--- next to the site rather than in the shared core that neither service owns.
-alter table sites add column if not exists hsts_max_age integer check (hsts_max_age is null or hsts_max_age between 0 and 63072000);
-alter table sites add column if not exists hsts_include_subdomains boolean not null default false;
+-- Presence of this row enables Naru for a site. Keeping product state out of
+-- `sites` makes the core identical for standalone and integrated deployments.
+create table naru_site_settings (
+  site_id uuid primary key references sites(id) on delete cascade,
+  -- Applied to site responses; plaintext HTTP-01 remains tenant-neutral and
+  -- HSTS is omitted from ordinary plaintext redirects.
+  response_headers jsonb not null default '{}'::jsonb
+    check (jsonb_typeof(response_headers) = 'object'),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+insert into control_plane_modules(name, schema_version) values ('naru', 1);
 
 -- naru control plane.
 --
@@ -39,7 +44,7 @@ alter table sites add column if not exists hsts_include_subdomains boolean not n
 -- than in whatever order the database happens to return rows.
 create table upstreams (
   id uuid primary key default gen_random_uuid(),
-  site_id uuid not null references sites(id) on delete cascade,
+  site_id uuid not null references naru_site_settings(site_id) on delete cascade,
   priority integer not null default 0,
   pattern text not null check (pattern = '/*' or pattern ~ '^/[^[:space:]]*$'),
   -- `http://` is accepted here and refused by the edge unless that origin is on
@@ -53,13 +58,10 @@ create table upstreams (
   preserve_host boolean not null default false,
   timeout_ms integer not null default 30000 check (timeout_ms between 100 and 300000),
   max_concurrent integer not null default 64 check (max_concurrent between 1 and 10000),
-  -- Headers set on every response this route answers, as a flat object of name
-  -- to value. Which names are permitted is decided in the edge against an allow
-  -- list and is deliberately not restated here: one statement of the rule is
-  -- one that cannot drift, and the edge is where a rejected row is skipped with
-  -- a warning while the rest of the table keeps serving.
-  response_headers jsonb not null default '{}'::jsonb
-    check (jsonb_typeof(response_headers) = 'object'),
+  -- Strings set or replace an upstream request header; null removes a client
+  -- header. The edge owns the protected-name policy.
+  request_headers jsonb not null default '{}'::jsonb
+    check (jsonb_typeof(request_headers) = 'object'),
   created_at timestamptz not null default now()
 );
 create index upstreams_site_idx on upstreams(site_id, priority);
@@ -95,7 +97,7 @@ create table edges (
 -- set, so a site served by one edge activates immediately while a site served
 -- by two waits for both.
 create table site_edges (
-  site_id uuid not null references sites(id) on delete cascade,
+  site_id uuid not null references naru_site_settings(site_id) on delete cascade,
   edge_id text not null references edges(id) on delete cascade,
   primary key (site_id, edge_id)
 );
@@ -249,7 +251,8 @@ $$;
 
 create function naru_is_admin() returns boolean
 language sql stable security definer set search_path = public, auth, pg_temp as $$
-  select exists (select 1 from public.admin_users where user_id = auth.uid())
+  select coalesce(auth.jwt()->>'aal', '') = 'aal2'
+    and exists (select 1 from public.admin_users where user_id = auth.uid())
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -305,8 +308,7 @@ returns table (
   host text, pattern text, upstream text,
   strip_prefix boolean, preserve_host boolean,
   timeout_ms bigint, max_concurrent integer,
-  hsts_max_age integer, hsts_include_subdomains boolean,
-  response_headers jsonb
+  request_headers jsonb, response_headers jsonb
 )
 language plpgsql stable security definer set search_path = public, auth, pg_temp as $$
 declare edge text;
@@ -315,10 +317,9 @@ begin
   return query
   select d.host, u.pattern, u.url, u.strip_prefix, u.preserve_host,
          u.timeout_ms::bigint, u.max_concurrent,
-         s.hsts_max_age, s.hsts_include_subdomains,
-         u.response_headers
+         u.request_headers, ns.response_headers
   from domains d
-  join sites s on s.id = d.site_id
+  join naru_site_settings ns on ns.site_id = d.site_id
   join upstreams u on u.site_id = d.site_id
   join site_edges se on se.site_id = d.site_id and se.edge_id = edge
   order by d.host, u.priority, u.created_at;
@@ -700,6 +701,7 @@ end $$;
 -- above; administrators get direct access for management.
 alter table sites             enable row level security;
 alter table domains           enable row level security;
+alter table naru_site_settings enable row level security;
 alter table upstreams         enable row level security;
 alter table edges             enable row level security;
 alter table site_edges        enable row level security;
@@ -711,6 +713,7 @@ alter table acme_challenges   enable row level security;
 
 create policy admin_all on sites      for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
 create policy admin_all on domains    for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
+create policy admin_all on naru_site_settings for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
 create policy admin_read on admin_users for select to authenticated using (naru_is_admin());
 create policy admin_all on upstreams  for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
 create policy admin_all on edges      for all to authenticated using (naru_is_admin()) with check (naru_is_admin());
@@ -758,7 +761,7 @@ alter default privileges for role postgres in schema public
 -- is absent from both column lists: an edge enrolls its own identity, and no
 -- console session may nominate a sealing recipient. `auth_user_id` can be set
 -- once, at creation, and the trigger above refuses to move it afterwards.
-grant select, insert, update, delete on sites, domains, upstreams to authenticated;
+grant select, insert, update, delete on sites, domains, naru_site_settings, upstreams to authenticated;
 grant select, insert, update, delete on site_edges to authenticated;
 grant select, delete on edges to authenticated;
 grant insert (id, auth_user_id) on edges to authenticated;
