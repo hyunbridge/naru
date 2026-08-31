@@ -121,7 +121,7 @@ impl DynamicCertResolver {
         expiries
     }
 
-    #[cfg(test)]
+    /// Whether this edge can terminate TLS for anything at all.
     pub fn has_any(&self) -> bool {
         !self.by_host.read().unwrap().is_empty()
     }

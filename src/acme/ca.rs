@@ -7,13 +7,21 @@
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::StreamExt;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
-    NewOrder, OrderStatus, RetryPolicy,
+    NewOrder, Order, OrderStatus, RetryPolicy,
 };
+use rustls::pki_types::pem::PemObject;
+use serde::{Deserialize, Serialize};
 use tracing::info;
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+const MAX_ACME_BODY_BYTES: usize = 1024 * 1024;
 
 /// The challenge types naru can answer.
 ///
@@ -106,6 +114,8 @@ pub struct Directory {
     /// which is the behaviour worth having: asking for 45-day certificates and
     /// quietly getting 90-day ones is how a renewal window ends up wrong.
     pub profile: Option<String>,
+    /// Select among the chains the CA offers under RFC 8555 section 7.4.2.
+    pub preferred_chain_root_common_name: Option<String>,
 }
 
 impl Directory {
@@ -153,10 +163,16 @@ pub async fn register(
         .map_err(|error| not_a_directory(error, &directory.url))?;
 
     let serialized = serde_json::to_vec(&credentials).context("serialize account credentials")?;
+    let preferred_chain = PreferredChain::new(
+        directory,
+        &account,
+        credentials.private_key().secret_pkcs8_der(),
+    )?;
     Ok((
         Box::new(InstantAcme {
             account,
             profile: directory.profile.clone(),
+            preferred_chain,
         }),
         serialized,
     ))
@@ -169,14 +185,17 @@ pub async fn restore(
 ) -> Result<Box<dyn CertificateAuthority>> {
     let credentials: AccountCredentials =
         serde_json::from_slice(credentials).context("parse account credentials")?;
+    let key = zeroize::Zeroizing::new(credentials.private_key().secret_pkcs8_der().to_vec());
     let account = directory
         .builder()?
         .from_credentials(credentials)
         .await
         .map_err(|error| not_a_directory(error, &directory.url))?;
+    let preferred_chain = PreferredChain::new(directory, &account, &key)?;
     Ok(Box::new(InstantAcme {
         account,
         profile: directory.profile.clone(),
+        preferred_chain,
     }))
 }
 
@@ -197,6 +216,250 @@ fn not_a_directory(error: instant_acme::Error, url: &str) -> anyhow::Error {
 struct InstantAcme {
     account: Account,
     profile: Option<String>,
+    preferred_chain: Option<PreferredChain>,
+}
+
+impl InstantAcme {
+    async fn download_certificate(
+        &self,
+        order: &mut Order,
+        context: &'static str,
+    ) -> Result<String> {
+        let default = order
+            .poll_certificate(&RetryPolicy::default())
+            .await
+            .context(context)?;
+        let Some(preference) = &self.preferred_chain else {
+            return Ok(default);
+        };
+        let url = order
+            .state()
+            .certificate
+            .as_deref()
+            .ok_or_else(|| anyhow!("valid order has no certificate URL"))?;
+        Ok(preference.select(url, default).await)
+    }
+}
+
+// instant-acme discards certificate response Link headers. Delete this
+// POST-as-GET shim when it exposes RFC 8555 alternate chains.
+struct PreferredChain {
+    root_common_name: String,
+    directory_url: String,
+    account_id: String,
+    key: EcdsaKeyPair,
+    http: reqwest::Client,
+}
+
+#[derive(Deserialize)]
+struct AcmeDirectory {
+    #[serde(rename = "newNonce")]
+    new_nonce: String,
+}
+
+#[derive(Serialize)]
+struct Jose {
+    protected: String,
+    payload: &'static str,
+    signature: String,
+}
+
+impl PreferredChain {
+    fn new(directory: &Directory, account: &Account, key: &[u8]) -> Result<Option<Self>> {
+        let Some(root_common_name) = directory.preferred_chain_root_common_name.clone() else {
+            return Ok(None);
+        };
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60));
+        if let Some(path) = &directory.ca_bundle_path {
+            let pem = std::fs::read(path)
+                .with_context(|| format!("load the ACME CA bundle {}", path.display()))?;
+            for certificate in
+                reqwest::Certificate::from_pem_bundle(&pem).context("parse the ACME CA bundle")?
+            {
+                builder = builder.add_root_certificate(certificate);
+            }
+        }
+        Ok(Some(Self {
+            root_common_name,
+            directory_url: directory.url.clone(),
+            account_id: account.id().to_string(),
+            key: EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, key)
+                .map_err(|error| anyhow!("parse the ACME account key: {error}"))?,
+            http: builder
+                .build()
+                .context("build the preferred-chain client")?,
+        }))
+    }
+
+    async fn select(&self, certificate_url: &str, fallback: String) -> String {
+        match self.chains(certificate_url).await {
+            Ok(chains) => {
+                for (index, chain) in chains.iter().enumerate() {
+                    if chain_has_root_common_name(chain, &self.root_common_name) {
+                        info!(
+                            root_common_name = %self.root_common_name,
+                            alternate = index != 0,
+                            "selected preferred ACME certificate chain"
+                        );
+                        return chain.clone();
+                    }
+                }
+                tracing::warn!(
+                    root_common_name = %self.root_common_name,
+                    "the CA offered no matching certificate chain; using its default"
+                );
+                chains.into_iter().next().unwrap_or(fallback)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = crate::chain(&error),
+                    root_common_name = %self.root_common_name,
+                    "could not inspect alternate certificate chains; using the CA default"
+                );
+                fallback
+            }
+        }
+    }
+
+    async fn chains(&self, certificate_url: &str) -> Result<Vec<String>> {
+        let directory: AcmeDirectory = serde_json::from_slice(
+            &response_body(self.http.get(&self.directory_url).send().await?).await?,
+        )
+        .context("parse the ACME directory for preferred-chain selection")?;
+        let (headers, default) = self
+            .post_as_get(certificate_url, &directory.new_nonce)
+            .await?;
+        let base = url::Url::parse(certificate_url).context("parse the ACME certificate URL")?;
+        let mut chains = vec![default];
+        for alternate in alternate_links(&headers).into_iter().take(8) {
+            let url = base
+                .join(&alternate)
+                .context("resolve an alternate chain URL")?;
+            if url.username() != ""
+                || url.password().is_some()
+                || (base.scheme() == "https" && url.scheme() != "https")
+            {
+                return Err(anyhow!("unsafe alternate chain URL {url}"));
+            }
+            match self.post_as_get(url.as_str(), &directory.new_nonce).await {
+                Ok((_, chain)) => chains.push(chain),
+                Err(error) => tracing::warn!(
+                    %url,
+                    error = crate::chain(&error),
+                    "could not download an alternate certificate chain"
+                ),
+            }
+        }
+        Ok(chains)
+    }
+
+    async fn post_as_get(
+        &self,
+        url: &str,
+        new_nonce_url: &str,
+    ) -> Result<(reqwest::header::HeaderMap, String)> {
+        let nonce_response = self.http.head(new_nonce_url).send().await?;
+        if !nonce_response.status().is_success() {
+            return Err(anyhow!(
+                "ACME newNonce returned {}",
+                nonce_response.status()
+            ));
+        }
+        let nonce = nonce_response
+            .headers()
+            .get("replay-nonce")
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| anyhow!("ACME newNonce returned no Replay-Nonce"))?;
+        let protected = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({
+            "alg": "ES256",
+            "kid": self.account_id,
+            "nonce": nonce,
+            "url": url,
+        }))?);
+        let signing_input = format!("{protected}.");
+        let signature = self
+            .key
+            .sign(&SystemRandom::new(), signing_input.as_bytes())
+            .map_err(|_| anyhow!("sign the ACME certificate request"))?;
+        let body = serde_json::to_vec(&Jose {
+            protected,
+            payload: "",
+            signature: URL_SAFE_NO_PAD.encode(signature.as_ref()),
+        })?;
+        let response = self
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/jose+json")
+            .header(reqwest::header::ACCEPT, "application/pem-certificate-chain")
+            .body(body)
+            .send()
+            .await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response_body(response).await?;
+        if !status.is_success() {
+            return Err(anyhow!("download the ACME certificate: HTTP {status}"));
+        }
+        Ok((
+            headers,
+            String::from_utf8(body).context("ACME certificate is not UTF-8 PEM")?,
+        ))
+    }
+}
+
+async fn response_body(response: reqwest::Response) -> Result<Vec<u8>> {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len().saturating_add(chunk.len()) > MAX_ACME_BODY_BYTES {
+            return Err(anyhow!("ACME response exceeds {MAX_ACME_BODY_BYTES} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn alternate_links(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+    headers
+        .get_all(reqwest::header::LINK)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',').map(str::trim))
+        .filter_map(|value| {
+            let (target, parameters) = value.strip_prefix('<')?.split_once('>')?;
+            parameters
+                .split(';')
+                .filter_map(|parameter| parameter.trim().split_once('='))
+                .any(|(name, relations)| {
+                    name.eq_ignore_ascii_case("rel")
+                        && relations
+                            .trim_matches('"')
+                            .split_ascii_whitespace()
+                            .any(|relation| relation.eq_ignore_ascii_case("alternate"))
+                })
+                .then(|| target.to_string())
+        })
+        .collect()
+}
+
+fn chain_has_root_common_name(chain: &str, expected: &str) -> bool {
+    let Some(last) = rustls::pki_types::CertificateDer::pem_slice_iter(chain.as_bytes()).last()
+    else {
+        return false;
+    };
+    let Ok(last) = last else { return false };
+    let Ok((_, certificate)) = X509Certificate::from_der(last.as_ref()) else {
+        return false;
+    };
+    certificate
+        .issuer()
+        .iter_common_name()
+        .filter_map(|name| name.as_str().ok())
+        .any(|name| name == expected)
 }
 
 #[async_trait]
@@ -216,10 +479,12 @@ impl CertificateAuthority for InstantAcme {
                 Ok(mut existing) => match existing.refresh().await.map(|state| state.status) {
                     // `poll_ready` does not complete for already finalized orders.
                     Ok(OrderStatus::Valid | OrderStatus::Processing) => {
-                        return existing
-                            .poll_certificate(&RetryPolicy::default())
-                            .await
-                            .context("download the certificate of a resumed order");
+                        return self
+                            .download_certificate(
+                                &mut existing,
+                                "download the certificate of a resumed order",
+                            )
+                            .await;
                     }
                     Ok(OrderStatus::Pending | OrderStatus::Ready) => resumed = Some(existing),
                     Ok(OrderStatus::Invalid) => {
@@ -327,10 +592,8 @@ impl CertificateAuthority for InstantAcme {
             .finalize_csr(csr_der)
             .await
             .context("finalize the order")?;
-        order
-            .poll_certificate(&RetryPolicy::default())
+        self.download_certificate(&mut order, "download the certificate")
             .await
-            .context("download the certificate")
     }
 }
 
@@ -383,6 +646,31 @@ pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_chain_metadata_is_recognized() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(
+            reqwest::header::LINK,
+            r#"<../1>; rel="alternate", <https://ca.test/index>; rel="index""#
+                .parse()
+                .unwrap(),
+        );
+        headers.append(
+            reqwest::header::LINK,
+            r#"<../2>; rel="up alternate""#.parse().unwrap(),
+        );
+        assert_eq!(alternate_links(&headers), ["../1", "../2"]);
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["example.com".into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "GlobalSign");
+        let chain = params.self_signed(&key).unwrap().pem();
+        assert!(chain_has_root_common_name(&chain, "GlobalSign"));
+        assert!(!chain_has_root_common_name(&chain, "GTS Root R1"));
+    }
 
     #[test]
     fn challenge_kinds_use_their_rfc_names() {

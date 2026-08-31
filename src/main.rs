@@ -785,6 +785,9 @@ async fn main() -> anyhow::Result<()> {
                     url: directory,
                     ca_bundle_path: cfg.acme_ca_bundle_path.clone(),
                     profile: cfg.acme_profile.clone(),
+                    preferred_chain_root_common_name: cfg
+                        .acme_preferred_chain_root_common_name
+                        .clone(),
                 },
                 edge_id: cfg.edge_id.clone(),
                 lease_ttl_secs: cfg.lease_ttl_secs,

@@ -41,10 +41,17 @@ impl Activator {
         now: u64,
     ) -> Result<()> {
         for host in hosts {
-            let Some(order) = store.load_order_for_host(directory, host).await? else {
+            // The newest *valid* order, not the newest order: a renewal that
+            // is still pending, or that failed, sits in front of the
+            // certificate this host is being served with. Taking the newest row
+            // meant a restart mid-renewal installed nothing at all.
+            let Some(order) = store
+                .load_order_for_host(directory, host, Some("VALID"))
+                .await?
+            else {
                 continue;
             };
-            if order.status != "VALID" || order.certificate.is_none() {
+            if order.certificate.is_none() {
                 continue;
             }
             if self.active_order_for(host).as_deref() == Some(order.order_id.as_str()) {
@@ -219,6 +226,43 @@ mod tests {
             .await
             .unwrap();
         assert!(resolver_b.has_any());
+    }
+
+    /// A renewal in flight is a newer order than the certificate in service. An
+    /// edge that restarted while one was pending or failing found only that row
+    /// and installed nothing, so it came back unable to terminate TLS for a
+    /// host whose certificate was still perfectly good.
+    #[tokio::test]
+    async fn a_restart_during_a_renewal_comes_back_with_the_certificate_it_had() {
+        let store = InMemoryStore::new();
+        let a = identity("edge-a");
+        store.enroll_edge("edge-a", &a.public_key).await.unwrap();
+        store
+            .create_order(&valid_order("example.com", &[&a]))
+            .await
+            .unwrap();
+        for status in ["PENDING", "FAILED"] {
+            let mut renewal = valid_order("example.com", &[&a]);
+            renewal.order_id = format!("renewal-{status}");
+            renewal.status = status.into();
+            renewal.certificate = None;
+            store.create_order(&renewal).await.unwrap();
+        }
+
+        let resolver = DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
+        let activator = Activator::new(Arc::clone(&resolver));
+        activator
+            .activate_ready(&store, &a, "dir", &["example.com".to_string()], now())
+            .await
+            .unwrap();
+        assert!(
+            resolver.has_any(),
+            "a pending renewal must not take a working certificate out of service"
+        );
+        assert_eq!(
+            activator.active_order_for("example.com").as_deref(),
+            Some("order-1")
+        );
     }
 
     /// An order sealed to someone else is another tenant's, not a failure — the

@@ -38,7 +38,7 @@ const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host")
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 /// How long a resolved address set is reused.
-// ponytail: fixed TTL, not the record's own. `lookup_host` does not expose TTLs;
+// This is a fixed TTL, not the record's own. `lookup_host` does not expose TTLs;
 // swap in hickory-resolver if upstreams start relying on short-TTL failover.
 const DNS_TTL: Duration = Duration::from_secs(30);
 

@@ -136,6 +136,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
 
 # ACME: account keys (ES256), key sealing (HPKE/X25519), CSRs, chain validation.
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys"] }
 base64 = "0.22"
 hex = "0.4"
 sha2 = "0.11"

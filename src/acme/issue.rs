@@ -115,7 +115,7 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
     ) -> Result<Option<AcmeOrder>> {
         if let Some(existing) = self
             .store
-            .load_order_for_host(&self.directory, host)
+            .load_order_for_host(&self.directory, host, None)
             .await?
         {
             if existing.status == "VALID"
@@ -150,7 +150,7 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
         // something to resume from.
         let mut record = match self
             .store
-            .load_order_for_host(&self.directory, host)
+            .load_order_for_host(&self.directory, host, None)
             .await?
             .filter(|record| record.status != "VALID")
         {
@@ -223,17 +223,16 @@ impl<'a, S: AcmeStore + ?Sized> Issuer<'a, S> {
             propagation: self.propagation,
             store: self.store,
             answers: self.answers,
-            order_id: record.order_id.clone(),
             expires_at: now + self.challenge_ttl_secs,
-            order_url: Mutex::new(None),
+            record: Mutex::new(record.clone()),
         };
         let outcome = ca
             .obtain(host, record.order_url.as_deref(), &csr_der, &publisher)
             .await;
 
-        // Capture the URL before propagating failure so the stored order remains
-        // resumable and retries do not spend unnecessary CA orders.
-        if let Some(url) = publisher.order_url.lock().unwrap().take() {
+        // The publisher has already persisted the order URL; this only carries
+        // it back into the record this pass goes on to write.
+        if let Some(url) = publisher.record.lock().unwrap().order_url.clone() {
             record.order_url = Some(url);
         }
         let certificate_pem = outcome?;
@@ -272,17 +271,16 @@ struct StorePublisher<'a, S: AcmeStore + ?Sized> {
     propagation: std::time::Duration,
     store: &'a S,
     answers: &'a crate::acme::ChallengeAnswers,
-    order_id: String,
     expires_at: u64,
-    /// The URL the CA named for this order, read back by `drive` whether the
-    /// issuance went on to succeed or not.
-    order_url: Mutex<Option<String>>,
+    /// The order as stored, so the URL the CA names can be persisted the moment
+    /// it is known and read back by `drive` afterwards.
+    record: Mutex<AcmeOrder>,
 }
 
 impl<S: AcmeStore + ?Sized> StorePublisher<'_, S> {
     async fn write(&self, host: &str, challenge: &Challenge, status: &str) -> Result<()> {
         let record = AcmeChallenge {
-            order_id: Some(self.order_id.clone()),
+            order_id: Some(self.record.lock().unwrap().order_id.clone()),
             kind: challenge.kind.as_str().to_string(),
             host: host.to_string(),
             token: challenge.token.clone(),
@@ -322,7 +320,17 @@ impl<S: AcmeStore + ?Sized> StorePublisher<'_, S> {
 #[async_trait]
 impl<S: AcmeStore + ?Sized> ChallengePublisher for StorePublisher<'_, S> {
     async fn order_created(&self, order_url: &str) -> Result<()> {
-        *self.order_url.lock().unwrap() = Some(order_url.to_string());
+        // Persisted here rather than when the issuance returns. Between the two
+        // the CA is validating, which is the longest and likeliest place to
+        // lose the process; an order whose URL was never written cannot be
+        // resumed, and the next pass spends a fresh one against the CA's
+        // duplicate-order budget.
+        let record = {
+            let mut record = self.record.lock().unwrap();
+            record.order_url = Some(order_url.to_string());
+            record.clone()
+        };
+        self.store.update_order(&record).await?;
         Ok(())
     }
 
@@ -471,6 +479,57 @@ mod tests {
         store
     }
 
+    /// A CA that names the order, then reads back what the edge has actually
+    /// stored — which is all a process that dies during validation leaves
+    /// behind — before failing the way a dead process would.
+    struct InspectingCa<'a> {
+        store: &'a InMemoryStore,
+        stored_url: StdMutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl CertificateAuthority for InspectingCa<'_> {
+        async fn obtain(
+            &self,
+            host: &str,
+            _resume: Option<&str>,
+            _csr_der: &[u8],
+            publisher: &dyn ChallengePublisher,
+        ) -> Result<String> {
+            publisher.order_created("https://acme.test/order/9").await?;
+            *self.stored_url.lock().unwrap() = self
+                .store
+                .load_order_for_host("dir", host, None)
+                .await
+                .unwrap()
+                .and_then(|order| order.order_url);
+            Err(anyhow!("the process died while the CA was validating"))
+        }
+    }
+
+    /// Validation is the longest part of an issuance and the likeliest place to
+    /// lose the process. Keeping the order URL in memory until the pass returned
+    /// meant a kill in that window left an order that could not be resumed, and
+    /// the next pass spent a fresh one against the CA's duplicate-order budget.
+    #[tokio::test]
+    async fn the_order_url_is_stored_before_the_ca_starts_validating() {
+        let a = identity("edge-a");
+        let store = store_with(&[&a]).await;
+        let ca = InspectingCa {
+            store: &store,
+            stored_url: StdMutex::new(None),
+        };
+        let _ = Issuer::immediate(&store, &answers(), &a, "dir")
+            .ensure_certificate(&ca, "example.com", now())
+            .await;
+
+        assert_eq!(
+            ca.stored_url.into_inner().unwrap().as_deref(),
+            Some("https://acme.test/order/9"),
+            "an order the CA has already created must be resumable from storage"
+        );
+    }
+
     #[tokio::test]
     async fn issuance_seals_the_key_to_every_edge() {
         let a = identity("edge-a");
@@ -555,7 +614,7 @@ mod tests {
                 .is_err()
         );
         let record = store
-            .load_order_for_host("dir", "example.com")
+            .load_order_for_host("dir", "example.com", None)
             .await
             .unwrap()
             .unwrap();
@@ -603,7 +662,7 @@ mod tests {
         assert_eq!(failing.resume_arguments(), [None], "the first order is new");
 
         let record = store
-            .load_order_for_host("dir", "example.com")
+            .load_order_for_host("dir", "example.com", None)
             .await
             .unwrap()
             .unwrap();
@@ -636,7 +695,7 @@ mod tests {
             .ensure_certificate(&FakeCa::failing(), "example.com", now())
             .await;
         let first = store
-            .load_order_for_host("dir", "example.com")
+            .load_order_for_host("dir", "example.com", None)
             .await
             .unwrap()
             .unwrap();
@@ -650,7 +709,7 @@ mod tests {
             .await
             .unwrap();
         let second = store
-            .load_order_for_host("dir", "example.com")
+            .load_order_for_host("dir", "example.com", None)
             .await
             .unwrap()
             .unwrap();

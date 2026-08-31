@@ -144,6 +144,7 @@ ACME settings:
 | `NARU_ACME_CA_BUNDLE` | — | additional trust anchors for the ACME service |
 | `NARU_IDENTITY_KEY` | `<workdir>/identity.key` | persistent X25519 identity, mode `0600` |
 | `NARU_ACME_PROFILE` | — | CA-specific issuance profile |
+| `NARU_ACME_PREFERRED_CHAIN_ROOT_COMMON_NAME` | — | prefer a CA-offered chain by root common name |
 | `NARU_ACME_RENEWAL_WINDOW_DAYS` | `30` | renewal threshold, 1–75 days |
 | `NARU_LEASE_TTL_SECS` | `60` | issuance lease lifetime |
 

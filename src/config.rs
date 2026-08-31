@@ -49,6 +49,8 @@ pub struct Config {
     /// whatever the CA issues by default. A name the CA does not know fails the
     /// order rather than falling back.
     pub acme_profile: Option<String>,
+    /// Prefer an ACME-offered chain whose root has this common name.
+    pub acme_preferred_chain_root_common_name: Option<String>,
     /// Renew once this much of a certificate's life remains.
     pub acme_renewal_window_secs: u64,
     /// How long the issuance lease is held before it must be renewed.
@@ -165,6 +167,9 @@ impl Config {
             acme_ca_bundle_path: env("NARU_ACME_CA_BUNDLE").map(PathBuf::from),
             acme_agree_tos: env_bool("NARU_ACME_AGREE_TOS", false)?,
             acme_profile: env("NARU_ACME_PROFILE"),
+            acme_preferred_chain_root_common_name: env(
+                "NARU_ACME_PREFERRED_CHAIN_ROOT_COMMON_NAME",
+            ),
             // A third of the 90 days a CA issues by default, which is where
             // this number came from when it was a constant.
             acme_renewal_window_secs: env_u64("NARU_ACME_RENEWAL_WINDOW_DAYS", 30)?
@@ -336,6 +341,7 @@ mod tests {
             "NARU_SUPABASE_URL",
             "NARU_HTTPS_ADDR",
             "NARU_ACME_DIRECTORY",
+            "NARU_ACME_PREFERRED_CHAIN_ROOT_COMMON_NAME",
         ] {
             // Edition 2024 made this unsafe, and it is right to: the process
             // environment is global and `remove_var` races any thread reading
@@ -357,6 +363,7 @@ mod tests {
         // limiting starts.
         assert_eq!(cfg.acme_renewal_window_secs, 30 * 86_400);
         assert_eq!(cfg.acme_profile, None, "no profile means the CA's default");
+        assert_eq!(cfg.acme_preferred_chain_root_common_name, None);
 
         // Both ends of the range have a failure behind them: a window of zero
         // renews only after expiry, and one longer than any certificate the CA
