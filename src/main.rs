@@ -684,6 +684,8 @@ async fn main() -> anyhow::Result<()> {
             routes: Arc::clone(&routes),
             metrics: Arc::clone(&engine.metrics),
             resolver: Arc::clone(&resolver),
+            certs_required: acme_store.is_some(),
+            shutdown: shutdown_rx.clone(),
         }),
         mgmt_listener,
         shutdown_rx.clone(),

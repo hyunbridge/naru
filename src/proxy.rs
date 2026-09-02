@@ -441,31 +441,34 @@ where
         if self.timed_out {
             return Poll::Ready(None);
         }
+        // The deadline is absolute, so it is checked before the data and not
+        // only when there is none. An upstream that keeps a frame ready at
+        // every poll would otherwise stream past the timeout indefinitely,
+        // holding this response and its concurrency permit for as long as it
+        // cared to. Polling the timer first also registers its waker, so a
+        // body that goes quiet still wakes on the deadline.
+        if self.timeout.as_mut().poll(cx).is_ready() {
+            self.timed_out = true;
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                ResponseTimedOut,
+            ))));
+        }
         loop {
-            if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
-                match frame {
-                    Some(Ok(frame)) if frame.is_data() => {
-                        return Poll::Ready(Some(Ok(frame)));
-                    }
-                    // The old DataStream relay intentionally discarded
-                    // trailers. Keep that behavior while removing the adapter.
-                    Some(Ok(_)) => continue,
-                    Some(Err(error)) => {
-                        return Poll::Ready(Some(Err(std::io::Error::other(error))));
-                    }
-                    None => return Poll::Ready(None),
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) if frame.is_data() => {
+                    return Poll::Ready(Some(Ok(frame)));
                 }
+                // The old DataStream relay intentionally discarded trailers.
+                // Keep that behavior while removing the adapter.
+                Poll::Ready(Some(Ok(_))) => continue,
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Some(Err(std::io::Error::other(error))));
+                }
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
             }
-            break;
         }
-        if self.timeout.as_mut().poll(cx).is_pending() {
-            return Poll::Pending;
-        }
-        self.timed_out = true;
-        Poll::Ready(Some(Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            ResponseTimedOut,
-        ))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -631,7 +634,9 @@ pub(crate) fn validate_upstream_host(url: &url::Url) -> Result<(), ProxyError> {
     }
 }
 
-const UPSTREAM_PATH: &AsciiSet = &CONTROLS
+/// Characters a canonical path or an upstream target must not carry literally
+/// once it goes back on the wire.
+const WIRE_PATH: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
     .add(b'<')
@@ -642,13 +647,32 @@ const UPSTREAM_PATH: &AsciiSet = &CONTROLS
     .add(b'{')
     .add(b'}')
     .add(b'\\');
-const UPSTREAM_QUERY: &AsciiSet = &CONTROLS
+const WIRE_QUERY: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
     .add(b'#')
     .add(b'<')
     .add(b'>')
     .add(b'\'');
+
+/// Append a canonical path to `out` in wire form.
+///
+/// Canonicalization decoded the path exactly once, so every reader downstream —
+/// an origin, or a client following a `Location` — must be handed something
+/// that survives its own single decode pass unchanged. A literal percent is the
+/// case that bites: naru's single segment "%2F..%2F" would otherwise arrive as
+/// "//..//", which is precisely the cross-layer disagreement canonicalization
+/// exists to prevent.
+pub(crate) fn encode_path(path: &str, out: &mut String) {
+    for piece in path.split_inclusive('%') {
+        if let Some(before) = piece.strip_suffix('%') {
+            out.extend(utf8_percent_encode(before, WIRE_PATH));
+            out.push_str("%25");
+        } else {
+            out.extend(utf8_percent_encode(piece, WIRE_PATH));
+        }
+    }
+}
 
 pub fn upstream_uri(
     upstream: &Upstream,
@@ -665,28 +689,16 @@ pub fn upstream_uri(
         request_path
     };
     let forwarded = if forwarded.is_empty() { "/" } else { forwarded };
-    // The request path was decoded exactly once during canonicalization, and
-    // `set_path` does not escape '%'. Without this, a canonical path holding a
-    // literal percent is decoded a *second* time at the origin: naru's single
-    // segment "%2F..%2F" arrives there as "//..//", which is precisely the
-    // cross-layer disagreement canonicalization exists to prevent. The
-    // upstream's own base path is configuration already in wire form, so it is
-    // left alone.
+    // The upstream's own base path is configuration already in wire form, so it
+    // is left alone; only the request path is re-encoded.
     let mut path = String::with_capacity(
         upstream.base_path.len() + forwarded.len() + query.map_or(0, |query| query.len() + 1),
     );
     path.push_str(&upstream.base_path);
-    for piece in forwarded.split_inclusive('%') {
-        if let Some(before) = piece.strip_suffix('%') {
-            path.extend(utf8_percent_encode(before, UPSTREAM_PATH));
-            path.push_str("%25");
-        } else {
-            path.extend(utf8_percent_encode(piece, UPSTREAM_PATH));
-        }
-    }
+    encode_path(forwarded, &mut path);
     if let Some(query) = query {
         path.push('?');
-        path.extend(utf8_percent_encode(query, UPSTREAM_QUERY));
+        path.extend(utf8_percent_encode(query, WIRE_QUERY));
     }
 
     let mut parts = http::uri::Parts::default();
@@ -737,12 +749,10 @@ fn upstream_url(
 /// more survivors than rejects, so scanning once and hashing only the rejected
 /// names moves fewer entries than rebuilding the survivors.
 pub(crate) fn filter_response_headers(headers: &mut HeaderMap) {
-    let nominated = connection_nominated(headers);
+    remove_connection_nominated(headers);
     let removed = headers
         .keys()
-        .filter(|name| {
-            is_hop_by_hop(name) || is_server_owned_response_header(name) || nominated.contains(name)
-        })
+        .filter(|name| is_hop_by_hop(name) || is_server_owned_response_header(name))
         .cloned()
         .collect::<Vec<_>>();
     for name in removed {
@@ -750,47 +760,41 @@ pub(crate) fn filter_response_headers(headers: &mut HeaderMap) {
     }
 }
 
-/// Match nominations to names the parser already accepted, so an attacker
-/// cannot make this path parse and allocate a fresh name for every token.
-fn connection_nominated(headers: &HeaderMap) -> Vec<HeaderName> {
-    let mut nominated = Vec::new();
-    for value in headers.get_all(header::CONNECTION) {
+/// Keep all values alive even if an earlier token removes `Connection` itself.
+/// String-key removal is case-insensitive and allocates no header name, so
+/// repeated absent tokens cannot each force a scan of the entire header map.
+fn remove_connection_nominated(headers: &mut HeaderMap) {
+    let mut values = headers.get_all(header::CONNECTION).iter();
+    let Some(first) = values.next().cloned() else {
+        return;
+    };
+    let rest = values.cloned().collect::<Vec<_>>();
+    for value in std::iter::once(first).chain(rest) {
         if let Ok(value) = value.to_str() {
-            for token in value.split(',').map(str::trim) {
-                if !token.eq_ignore_ascii_case(header::CONNECTION.as_str())
-                    && let Some(name) = headers
-                        .keys()
-                        .find(|name| token.eq_ignore_ascii_case(name.as_str()))
-                        .cloned()
-                    && !nominated.contains(&name)
-                {
-                    nominated.push(name);
-                }
+            for token in value
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+            {
+                headers.remove(token);
             }
         }
     }
-    nominated
 }
 
 fn filter_request_headers(headers: &mut HeaderMap) -> Option<http::HeaderValue> {
-    let nominated = connection_nominated(headers);
+    remove_connection_nominated(headers);
     // Host is normally the only rejected name. Selecting it in one scan avoids
     // hashing every forbidden name merely to learn that it was absent.
     let removed = headers
         .keys()
-        .filter(|name| {
-            **name == header::HOST
-                || is_hop_by_hop(name)
-                || is_forwarding_header(name)
-                || nominated.contains(name)
-        })
+        .filter(|name| **name == header::HOST || is_hop_by_hop(name) || is_forwarding_header(name))
         .cloned()
         .collect::<Vec<_>>();
     let mut host = None;
     for name in removed {
-        let nominated = nominated.contains(&name);
         let value = headers.remove(&name);
-        if name == header::HOST && !nominated {
+        if name == header::HOST {
             host = value;
         }
     }
@@ -911,7 +915,7 @@ mod tests {
             method: http::Method::POST,
             version: HttpVersion::Http11,
             host: crate::canonical::Host::new("client.example", None),
-            path: "/upload".to_string(),
+            path: crate::canonical::CanonicalString::owned("/upload".to_string()),
             query: None,
         }
     }
@@ -1209,6 +1213,31 @@ mod tests {
         assert_eq!(
             body.frame().await.unwrap().unwrap_err().kind(),
             std::io::ErrorKind::TimedOut
+        );
+    }
+
+    /// The deadline is a deadline, not a stall detector. An upstream with a
+    /// frame ready at every poll used to stream indefinitely, because the timer
+    /// was only consulted when there was no data — and it held the response's
+    /// upstream concurrency permit for exactly as long.
+    #[tokio::test]
+    async fn a_body_with_data_always_ready_still_stops_at_the_deadline() {
+        let endless = futures_util::stream::repeat_with(|| {
+            Ok::<_, std::io::Error>(Frame::data(bytes::Bytes::from_static(b"x")))
+        });
+        let mut body = DeadlineBody::new(
+            http_body_util::StreamBody::new(endless),
+            tokio::time::Instant::now() + Duration::from_millis(10),
+        );
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            "x"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            body.frame().await.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "a ready frame must not outrank an expired deadline"
         );
     }
 
@@ -1564,6 +1593,50 @@ mod tests {
             assert_eq!(host, expected_host);
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn repeated_connection_tokens_preserve_filtering_within_request_limits() {
+        let mut original = HeaderMap::new();
+        original.insert(
+            header::HOST,
+            http::HeaderValue::from_static("client.example"),
+        );
+        for index in 0..95 {
+            original.insert(
+                HeaderName::from_bytes(format!("x-{index}").as_bytes()).unwrap(),
+                http::HeaderValue::from_static("keep"),
+            );
+        }
+        original.append("x-remove", http::HeaderValue::from_static("first"));
+        original.append("x-remove", http::HeaderValue::from_static("second"));
+        original.append(
+            header::CONNECTION,
+            http::HeaderValue::from_str(&format!("connection,{}", "z,".repeat(6_000))).unwrap(),
+        );
+        original.append(
+            header::CONNECTION,
+            http::HeaderValue::from_static("X-REMOVE, hOSt, ,bad token,x-remove"),
+        );
+        assert_eq!(original.len(), 100);
+        assert!(
+            original
+                .iter()
+                .map(|(name, value)| name.as_str().len() + value.len())
+                .sum::<usize>()
+                < 16_384
+        );
+
+        let (expected, expected_host) = straightforward_filtered_request_headers(&original);
+        let mut request = original.clone();
+        assert_eq!(filter_request_headers(&mut request), expected_host);
+        assert!(expected_host.is_none());
+        assert_eq!(request, expected);
+
+        let expected = straightforward_filtered_response_headers(&original);
+        filter_response_headers(&mut original);
+        assert_eq!(original, expected);
+        assert!(!original.contains_key("x-remove"));
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub struct Request {
     pub version: HttpVersion,
     pub host: Host,
     /// Canonical path: leading slash, NFC, single slashes, no dot segments.
-    pub path: String,
+    pub path: CanonicalString,
     /// Raw query string without the leading `?`, if present.
     pub query: Option<CanonicalString>,
 }
@@ -171,7 +171,21 @@ pub fn normalize(
             PathError::TooLong => RequestError::TooLong,
             _ => RequestError::BadPath,
         })?;
-    let path = canonical_path.into_owned();
+    // Borrowed means canonicalization was the identity, which is the ordinary
+    // request: no escapes, already NFC, no dot segments. Owning it there copied
+    // the path onto the heap on every request for nothing. The query beside it
+    // has always retained `http`'s own reference-counted storage; the path now
+    // does the same, and only a path that actually had to be rewritten
+    // allocates.
+    let path = match (canonical_path, path_and_query) {
+        // There is storage to point at only when the target carried one. An
+        // authority-form target — a CONNECT — has no path-and-query at all, and
+        // the "/" it defaults to above is not part of anything.
+        (std::borrow::Cow::Borrowed(_), Some(source)) => {
+            CanonicalString::path_and_query(source.clone(), 0..raw_path.len())
+        }
+        (canonical, _) => CanonicalString::owned(canonical.into_owned()),
+    };
     let query = query_range.map(|range| {
         CanonicalString::path_and_query(
             path_and_query
@@ -239,6 +253,54 @@ mod tests {
         assert_eq!(request.host.name, "borrowed.example");
         assert_eq!(request.path, "/already/canonical");
         assert_eq!(request.query.as_deref(), Some("quote=%22&slash=%2F"));
+    }
+
+    /// The ordinary request needs no rewriting, and it should not pay for one.
+    /// The path used to be copied onto the heap unconditionally, which is one
+    /// allocation and one copy on every request that changed nothing.
+    #[test]
+    fn an_already_canonical_path_keeps_the_parsed_storage() {
+        let p = parts(
+            http::Request::builder()
+                .uri("/api/users/123?x=1")
+                .header(http::header::HOST, "a.example"),
+        );
+        let request = normalize(&p, &limits()).unwrap();
+        assert_eq!(request.path, "/api/users/123");
+        assert!(
+            request.path.reuses_http_storage(),
+            "a path canonicalization did not touch must not be copied"
+        );
+
+        // And a path that genuinely had to be rewritten still owns its result;
+        // there is nothing in the parsed target to point at.
+        let rewritten = parts(
+            http::Request::builder()
+                .uri("/a/%7Eb")
+                .header(http::header::HOST, "a.example"),
+        );
+        let request = normalize(&rewritten, &limits()).unwrap();
+        assert_eq!(request.path, "/a/~b");
+        assert!(!request.path.reuses_http_storage());
+    }
+
+    /// A target with no path-and-query at all. The zero-copy path has nothing
+    /// to borrow from here, and reaching for it panicked the connection task on
+    /// a request any client can send.
+    #[test]
+    fn an_authority_form_target_has_no_storage_to_borrow() {
+        let mut request = http::Request::new(());
+        *request.method_mut() = http::Method::CONNECT;
+        *request.uri_mut() = "example.com:443".parse().unwrap();
+        request
+            .headers_mut()
+            .insert(http::header::HOST, "example.com:443".parse().unwrap());
+        let (p, _) = request.into_parts();
+        assert!(p.uri.path_and_query().is_none(), "the case under test");
+
+        let request = normalize(&p, &limits()).expect("a default target is still a valid path");
+        assert_eq!(request.path, "/");
+        assert!(!request.path.reuses_http_storage());
     }
 
     #[test]

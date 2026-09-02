@@ -15,6 +15,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -202,12 +203,36 @@ pub async fn serve_tls(
                 sni,
                 forwarded_for: ForwardedFor::from_peer(peer),
             });
-            let service = hyper::service::service_fn(move |request: hyper::Request<Incoming>| {
-                handle_secure_request(Arc::clone(&connection), request)
-            });
+            // Whether this connection has produced a request yet, which for
+            // HTTP/2 is the only visible evidence that the preface arrived.
+            let started = Arc::new(AtomicBool::new(false));
+            let service = {
+                let started = Arc::clone(&started);
+                hyper::service::service_fn(move |request: hyper::Request<Incoming>| {
+                    started.store(true, Ordering::Relaxed);
+                    handle_secure_request(Arc::clone(&connection), request)
+                })
+            };
             if h2 {
-                let conn = http2_builder(&limits).serve_connection(io, service);
-                let _ = watcher.watch(conn).await;
+                // A peer that completes the TLS handshake and then sends
+                // nothing holds its connection slot indefinitely: the
+                // header-read timeout below is HTTP/1 only, and hyper's HTTP/2
+                // keep-alive pings cannot start before the connection is
+                // established, which is exactly what the missing preface
+                // prevents. So the first request gets the same budget an
+                // HTTP/1 request head gets, and once one has arrived the
+                // connection is left alone — nginx bounds a new HTTP/2
+                // connection with `client_header_timeout` the same way, and a
+                // legitimate long-lived connection must not acquire a deadline.
+                let conn = watcher.watch(http2_builder(&limits).serve_connection(io, service));
+                tokio::pin!(conn);
+                match tokio::time::timeout(limits.header_read_timeout, &mut conn).await {
+                    Ok(_) => {}
+                    Err(_) if started.load(Ordering::Relaxed) => {
+                        let _ = conn.await;
+                    }
+                    Err(_) => {}
+                }
             } else {
                 let conn = http1_builder(&limits).serve_connection(io, service);
                 let _ = watcher.watch(conn).await;
@@ -652,6 +677,115 @@ mod tests {
             connected.is_ok(),
             "the probe must hand an untouched ClientHello to rustls: {:?}",
             connected.err()
+        );
+
+        let _ = tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    /// HTTP/2 has no header-read timeout and its keep-alive pings cannot start
+    /// before the connection is established, so a peer that finished the TLS
+    /// handshake and then sent no preface held its slot for good. A handful of
+    /// those is a denial of service against `max_connections`.
+    #[tokio::test]
+    async fn an_http2_peer_that_never_sends_a_preface_loses_its_connection() {
+        let rcgen::CertifiedKey {
+            cert,
+            signing_key: key_pair,
+        } = rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let cert_pem = cert.pem();
+        let resolver = crate::certs::DynamicCertResolver::new(crate::acme::ChallengeAnswers::new());
+        resolver
+            .install_for_host("example.test", &cert_pem, &key_pair.serialize_pem())
+            .unwrap();
+        let engine = Engine::new(
+            Arc::new(RouteStore::new()),
+            RequestLimits {
+                max_target_bytes: 8192,
+                max_path_bytes: 4096,
+                max_headers: 100,
+                max_header_bytes: 16384,
+            },
+            1024,
+            None,
+            crate::acme::ChallengeAnswers::new(),
+        );
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(Arc::new(crate::certs::server_config(resolver)));
+        let mut limits = limits();
+        limits.header_read_timeout = std::time::Duration::from_millis(200);
+        let (listener, addr) = bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server = tokio::spawn(serve_tls(engine, listener, acceptor, limits, rx));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(
+                rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let connect = || {
+            let connector = connector.clone();
+            async move {
+                connector
+                    .connect(
+                        rustls::pki_types::ServerName::try_from("example.test").unwrap(),
+                        tokio::net::TcpStream::connect(addr).await.unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let mut silent = connect().await;
+        // Read to the end rather than for a byte: hyper announces its SETTINGS
+        // the moment the connection is up, so a single read succeeds whether or
+        // not the connection is ever closed.
+        let mut drained = Vec::new();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            silent.read_to_end(&mut drained),
+        )
+        .await;
+        assert!(
+            closed.is_ok(),
+            "a connection that never sent a preface must not keep its slot"
+        );
+
+        // The other half of the claim, and the one a bad fix breaks: the
+        // deadline covers the wait for a first request, not the connection. An
+        // HTTP/2 connection that speaks is allowed to stay past it.
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(
+            TokioExecutor::new(),
+            TokioIo::new(connect().await),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(connection);
+        type EmptyBody = http_body_util::Empty<hyper::body::Bytes>;
+        let request = |sender: &mut hyper::client::conn::http2::SendRequest<EmptyBody>| {
+            sender.send_request(
+                hyper::Request::builder()
+                    .uri("https://example.test/")
+                    .header("host", "example.test")
+                    .body(EmptyBody::new())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(request(&mut sender).await.unwrap().status(), 404);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(
+            request(&mut sender).await.unwrap().status(),
+            404,
+            "an established connection must outlive the first-request deadline"
         );
 
         let _ = tx.send(true);

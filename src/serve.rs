@@ -295,7 +295,12 @@ fn relay(
 }
 
 fn https_redirect(request: &Request) -> http::Response<ResponseBody> {
-    let mut location = format!("https://{}{}", request.host.authority(), request.path);
+    // The path is canonical, which is to say decoded. Put back on the wire as
+    // is, a decoded '?' or '#' would move part of the path into the query or
+    // the fragment of the URL the client then requests over TLS; the query is
+    // already in wire form and stays untouched.
+    let mut location = format!("https://{}", request.host.authority());
+    crate::proxy::encode_path(&request.path, &mut location);
     if let Some(query) = &request.query {
         location.push('?');
         location.push_str(query);
@@ -610,6 +615,26 @@ mod tests {
             response.headers().get(header::LOCATION).unwrap(),
             "https://example.com:8443/docs"
         );
+    }
+
+    /// The redirect target has to survive the client's own decode pass, exactly
+    /// as a forwarded path has to survive the origin's. A canonical path is
+    /// already decoded, so putting it into `Location` unescaped moved part of
+    /// the path into the query: `/a%3Fb?x=1` was redirected to `/a?b?x=1`.
+    #[tokio::test]
+    async fn a_redirect_target_round_trips_through_the_client_that_follows_it() {
+        let engine = engine_with("example.com");
+        for (target, expected) in [
+            ("/a%3Fb?x=1", "https://example.com/a%3Fb?x=1"),
+            ("/a%23b", "https://example.com/a%23b"),
+            ("/a%25b", "https://example.com/a%25b"),
+            ("/a%20b", "https://example.com/a%20b"),
+        ] {
+            let response = engine.handle_plaintext(&parts("example.com", target)).await;
+            assert_eq!(response.status(), 308);
+            let location = response.headers().get(header::LOCATION).unwrap();
+            assert_eq!(location, expected, "redirecting {target}");
+        }
     }
 
     #[tokio::test]

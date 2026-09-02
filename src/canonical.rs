@@ -34,7 +34,7 @@ enum CanonicalSource {
 }
 
 impl CanonicalString {
-    fn owned(value: String) -> Self {
+    pub(crate) fn owned(value: String) -> Self {
         let end = value.len();
         Self {
             source: CanonicalSource::Owned(value),
@@ -76,7 +76,7 @@ impl CanonicalString {
     }
 
     #[cfg(test)]
-    fn reuses_http_storage(&self) -> bool {
+    pub(crate) fn reuses_http_storage(&self) -> bool {
         !matches!(self.source, CanonicalSource::Owned(_))
     }
 }
