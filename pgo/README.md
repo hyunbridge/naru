@@ -16,6 +16,20 @@ program semantics.
 
 ## Collection
 
+Run the `PGO refresh` workflow manually to produce native x86-64 and ARM64
+candidate artifacts. It drives the real TLS listener and proxy path with a
+fixed request mix, then proves the candidate can build the production source.
+The loopback-only training entry point is inert unless the workflow sets
+`NARU_PGO_ROLE` to `origin` or `proxy`.
+The artifact contains the candidate, raw counters, build logs and provenance;
+it does not update the committed release profile. Benchmark the candidate
+against both no PGO and the current profile before replacing either file here.
+
+`collect.sh` is the same operation outside Actions and requires `RUNNER_TEMP`,
+the pinned Rust toolchain with `llvm-tools-preview`, and `h2load`.
+
+The underlying compiler steps are:
+
 Use the pinned Rust toolchain on the architecture that will consume the profile.
 Release artifacts use the generic target CPU, so leave `TARGET_CPU` empty unless
 the consuming build deliberately sets the same value.
@@ -52,11 +66,9 @@ effects being measured on the Ampere A1 host.
 - `naru-x86_64.profdata`: collected 2026-08-24 on AMD Zen 1 from proxied
   requests, 64 KiB bodies, fresh handshakes, routing misses and plaintext
   redirects.
-- `naru-aarch64.profdata`: collected 2026-08-26 on Ampere A1 from keep-alive and
-  connection-churn requests, varied paths and headers, and 16 KiB POST bodies.
-  It did not include proxied or TLS traffic and was collected on a larger host
-  than the production edge, so refresh it under production traffic when
-  possible.
+- `naru-aarch64.profdata`: collected 2026-09-04 on Ampere A1 through the real
+  TLS listener and proxy path from HTTP/1.1 and HTTP/2 requests, 64 KiB and
+  16 KiB POST bodies, fresh handshakes, routing misses and plaintext redirects.
 
 The profile format belongs to the LLVM in the pinned toolchain. After changing
 `rust-toolchain.toml`, regenerate both profiles if the build reports them as

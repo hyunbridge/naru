@@ -28,6 +28,7 @@ mod control;
 mod listen;
 mod metrics;
 mod mgmt;
+mod pgo_train;
 mod proxy;
 mod request;
 mod route;
@@ -538,6 +539,10 @@ mod tests {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The training and release binaries must have identical profile hashes.
+    if std::env::var_os("NARU_PGO_ROLE").is_some() {
+        return pgo_train::run().await;
+    }
     // Keep blocking writes off serving tasks. A slow sink may drop access lines
     // rather than apply backpressure to tenant traffic.
     let stdout = CoalescingWriter::new(std::io::stdout(), std::time::Duration::from_millis(10));
